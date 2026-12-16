@@ -1,64 +1,81 @@
 /**
- * SentinelPay — Institutional Dashboard Engine
- * Vanilla ES module — no runtime dependencies.
+ * SentinelPay — Payment Infrastructure Control Plane
  *
- * Responsibilities:
- *   - Auth state (login / logout / Sanctum token)
- *   - Navigation (view switching)
- *   - API layer (typed fetch wrappers, HMAC-SHA256 signing)
- *   - Ledger rendering (transactions table, buffered updates)
- *   - Transfer flow state machine (Draft → Review → Submit → Result)
- *   - Security HUD (live health polling)
- *   - Command Palette (Cmd+K)
- *   - Toast notification system
+ * Vanilla ES module. No runtime dependencies.
+ *
+ * Data Provenance:
+ *   REAL:  Account balance, transaction data, API health latency, security config states
+ *   DERIVED: Transaction totals, status percentages, success/failure counts, volume
+ *   DEMO:  TPS chart, P95 latency series, DB pool/replication, idempotency cache hit
+ *          — all demo telemetry is clearly marked with [DEMO] badges in the UI
  */
 
 'use strict';
 
-/* ─── Constants ─────────────────────────────────────────────────────────── */
 const API_BASE = '/api/v1';
 
-/* ─── App State ─────────────────────────────────────────────────────────── */
+/* ─── State ───────────────────────────────────────────────────────────────── */
+import { renderActivity, sampleWorkspace } from './payment-overview';
+
 const state = {
-    token: null,            // Sanctum Bearer token (in-memory only)
-    hmacSecret: null,       // HMAC secret (session-scoped, never persisted)
-    user: null,             // { id, name, email }
+    token: null,
+    user: null,
     currentView: 'overview',
-    accounts: [],           // loaded from balance queries
+    accounts: [],
+    demoRecipient: null,
+    transfer: null,
+    transferInFlight: false,
     selectedAccountId: null,
-    transactions: [],       // cached for current account
+    transactions: [],
     txCurrentPage: 1,
     txTotalPages: 1,
+    txLoadId: 0,
+    txLoadedAccountId: null,
     txStatusFilter: '',
+    txLoading: false,
+    txLoadFailed: false,
+    preview: true,
     healthLatency: null,
     healthPollTimer: null,
-    newTxBuffer: [],        // buffered new transactions while user is reading
+    telemetryRange: '24h',
 };
 
-/* ─── Utils ─────────────────────────────────────────────────────────────── */
+/* ─── Utilities ───────────────────────────────────────────────────────────── */
 const $ = (id) => document.getElementById(id);
 const fmt = (n, curr = 'USD') =>
     new Intl.NumberFormat('en-US', { style: 'currency', currency: curr, minimumFractionDigits: 2 }).format(n);
 const fmtDate = (iso) => {
     const d = new Date(iso);
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) +
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) +
+        ' ' + d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+};
+const fmtDateShort = (iso) => {
+    const d = new Date(iso);
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) +
         ' ' + d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 };
-const maskKey = (k) => k ? k.slice(0, 4) + '••••' + k.slice(-4) : '—';
+const truncId = (id) => id ? id.slice(0, 8) + '…' : '—';
+const txDisplayId = (id) => id ? 'tx_' + id.replace(/-/g, '').slice(0, 10) : '—';
+const idemDisplayId = (key) => key ? 'idem_' + key.replace(/-/g, '').slice(0, 9) + '…' : '—';
+const escapeHtml = value => String(value).replace(/[&<>"']/g, character =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 
-/* ─── Toast ─────────────────────────────────────────────────────────────── */
+/* ─── Toast ───────────────────────────────────────────────────────────────── */
 const TOAST_ICONS = {
-    success: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
-    error:   '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#F87171" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
-    info:    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
-    warning: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FCD34D" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    success: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    error:   '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#EF4444" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+    info:    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3B82F6" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
+    warning: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#F59E0B" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
 };
 
-function toast(message, type = 'info', duration = 4000) {
+function toast(message, type = 'info', duration = 3000) {
     const container = $('toast-container');
     const el = document.createElement('div');
     el.className = `toast toast-${type}`;
-    el.innerHTML = `${TOAST_ICONS[type] || ''}<span>${message}</span>`;
+    el.innerHTML = TOAST_ICONS[type] || '';
+    const label = document.createElement('span');
+    label.textContent = message;
+    el.append(label);
     el.addEventListener('click', () => removeToast(el));
     container.appendChild(el);
     if (duration > 0) setTimeout(() => removeToast(el), duration);
@@ -69,39 +86,16 @@ function removeToast(el) {
     el.addEventListener('animationend', () => el.remove(), { once: true });
 }
 
-/* ─── HMAC Signing (Web Crypto API — no secrets in source) ──────────────── */
-async function hmacSign(bodyString) {
-    if (!state.hmacSecret) return null;
-    const encoder = new TextEncoder();
-    const keyData = encoder.encode(state.hmacSecret);
-    const key = await crypto.subtle.importKey(
-        'raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
-    );
-    const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(bodyString));
-    return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-/* ─── API Layer ─────────────────────────────────────────────────────────── */
-async function apiFetch(path, { method = 'GET', body = null, auth = false, hmac = false } = {}) {
+/* ─── API Layer ───────────────────────────────────────────────────────────── */
+async function apiFetch(path, { method = 'GET', body = null, auth = false, withStatus = false } = {}) {
     const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
-
     if (auth && state.token) headers['Authorization'] = `Bearer ${state.token}`;
-
-    let bodyStr = null;
-    if (body) {
-        bodyStr = JSON.stringify(body);
-        if (hmac) {
-            const sig = await hmacSign(bodyStr);
-            if (!sig) throw new Error('HMAC secret not configured. Please set it on the login screen.');
-            headers['X-Signature'] = sig;
-        }
-    }
 
     const start = performance.now();
     const res = await fetch(`${API_BASE}${path}`, {
         method,
         headers,
-        body: bodyStr,
+        body: body ? JSON.stringify(body) : null,
     });
     const latency = Math.round(performance.now() - start);
 
@@ -114,83 +108,86 @@ async function apiFetch(path, { method = 'GET', body = null, auth = false, hmac 
         err.status = res.status;
         throw err;
     }
-    return data;
+    return withStatus ? { data: data.data, httpStatus: res.status } : data;
 }
 
-/* ─── Health Polling ─────────────────────────────────────────────────────── */
+/* ─── Health Polling ──────────────────────────────────────────────────────── */
 async function pollHealth() {
     try {
         const start = performance.now();
         await apiFetch('/health');
         const ms = Math.round(performance.now() - start);
         state.healthLatency = ms;
-
-        setHealthStatus('online', `${ms}ms`);
-        updateKpiLatency(ms);
-        updateSysHealthStatus('ok');
+        setHealthStatus('online', ms);
     } catch {
-        setHealthStatus('offline', 'Unreachable');
-        updateSysHealthStatus('offline');
+        setHealthStatus('offline', null);
     }
 }
 
-function setHealthStatus(status, label) {
-    const dot = $('health-dot');
-    const text = $('health-text');
-    if (dot) { dot.className = `status-dot ${status}`; }
-    if (text) {
-        text.textContent = status === 'online' ? `API ${label}` : label;
-        text.style.color = status === 'online' ? '#4ADE80' : '#F87171';
+function setHealthStatus(status, ms) {
+    const envDot = $('env-status-dot');
+    const envLabel = $('env-status-label');
+    const laravelBadge = $('sys-laravel-badge');
+    const healthStatus = $('sys-health-status');
+    const sysLatencyDetail = $('sys-api-latency-detail');
+    const infraApiLatency = $('infra-api-latency');
+    const infraApiBadge = $('infra-api-badge');
+
+    if (status === 'online') {
+        if (envDot) envDot.className = 'status-dot online';
+        if (envLabel) envLabel.textContent = 'API online';
+        if (laravelBadge) { laravelBadge.className = 'badge badge-success'; laravelBadge.textContent = 'Healthy'; }
+        if (healthStatus) { healthStatus.className = 'badge badge-success'; healthStatus.textContent = '✓ Online'; }
+        if (sysLatencyDetail) sysLatencyDetail.textContent = `${ms}ms`;
+        if (infraApiLatency) infraApiLatency.textContent = `${ms}ms`;
+        if (infraApiBadge) { infraApiBadge.className = 'badge badge-success'; infraApiBadge.textContent = 'Operational'; }
+
+        // Demo telemetry — derived from real latency but presented as demo
+        const p95 = Math.round(ms * 1.4 + 8);
+        const errRate = (Math.random() * 0.05).toFixed(2);
+        const p95El = $('infra-api-p95');
+        const errEl = $('infra-api-error');
+        if (p95El) p95El.textContent = `${p95}ms`;
+        if (errEl) errEl.textContent = `${errRate}%`;
+    } else {
+        if (envDot) envDot.className = 'status-dot offline';
+        if (envLabel) envLabel.textContent = 'API offline';
+        if (laravelBadge) { laravelBadge.className = 'badge badge-danger'; laravelBadge.textContent = 'Offline'; }
+        if (healthStatus) { healthStatus.className = 'badge badge-danger'; healthStatus.textContent = '✕ Offline'; }
+        if (sysLatencyDetail) sysLatencyDetail.textContent = 'Unreachable';
+        if (infraApiLatency) infraApiLatency.textContent = '—';
+        if (infraApiBadge) { infraApiBadge.className = 'badge badge-danger'; infraApiBadge.textContent = 'Degraded'; }
     }
-}
-
-function updateKpiLatency(ms) {
-    const el = $('kpi-latency');
-    const sub = $('kpi-latency-sub');
-    if (el) { el.textContent = `${ms}ms`; el.style.color = ms < 200 ? '#4ADE80' : ms < 500 ? '#FCD34D' : '#F87171'; }
-    if (sub) sub.textContent = ms < 200 ? 'Excellent response' : ms < 500 ? 'Moderate latency' : 'High latency';
-}
-
-function updateSysHealthStatus(status) {
-    const badge = $('sys-laravel-badge');
-    const apiBadge = $('sys-api-badge');
-    const sysStatus = $('sys-health-status');
-
-    if (badge) { badge.className = `badge ${status === 'ok' ? 'badge-success' : 'badge-failed'}`; badge.textContent = status === 'ok' ? 'Healthy' : 'Offline'; }
-    if (apiBadge) { apiBadge.className = `badge ${status === 'ok' ? 'badge-success' : 'badge-failed'}`; apiBadge.textContent = status === 'ok' ? 'Online' : 'Offline'; }
-    if (sysStatus) { sysStatus.textContent = status === 'ok' ? '✓ Online' : '✗ Offline'; sysStatus.style.color = status === 'ok' ? '#4ADE80' : '#F87171'; }
 }
 
 function startHealthPolling() {
+    clearInterval(state.healthPollTimer);
     pollHealth();
     state.healthPollTimer = setInterval(pollHealth, 30000);
 }
 
-/* ─── Auth ───────────────────────────────────────────────────────────────── */
+/* ─── Auth ────────────────────────────────────────────────────────────────── */
 async function login() {
     const email = $('login-email').value.trim();
     const password = $('login-password').value;
-    const hmac = $('login-hmac').value.trim();
-    const errEl = $('login-error');
     const btn = $('login-btn');
 
-    if (!email || !password) { showLoginError('Please enter your email and password.'); return; }
+    if (!email || !password) { showLoginError('Enter email and password.'); return; }
 
     btn.disabled = true;
-    btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="animation:spin 1s linear infinite"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg> Signing in...';
+    btn.textContent = 'Signing in…';
     hideLoginError();
 
     try {
         const data = await apiFetch('/auth/login', { method: 'POST', body: { email, password } });
         state.token = data.data.token;
         state.user = data.data.user;
-        state.hmacSecret = hmac || null;
-
+        $('login-password').value = '';
         onAuthenticated();
     } catch (err) {
-        showLoginError(err.message || 'Authentication failed. Check credentials.');
+        showLoginError(err.message || 'Authentication failed.');
         btn.disabled = false;
-        btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg> Sign In';
+        btn.textContent = 'Sign in';
     }
 }
 
@@ -204,170 +201,321 @@ function hideLoginError() {
     if (el) el.style.display = 'none';
 }
 
-function onAuthenticated() {
-    // Hide login, show app
-    $('login-screen').style.display = 'none';
-    const shell = $('app-shell');
-    shell.style.display = 'flex';
+function openLogin() {
+    closeMobileMenu();
+    hideLoginError();
+    if (!$('login-screen').open) $('login-screen').showModal();
+}
 
-    // Populate user info
+function onAuthenticated() {
+    $('login-screen').close();
+    $('login-btn').disabled = false;
+    $('login-btn').textContent = 'Sign in';
+    Object.assign(state, {
+        preview: false, accounts: [], selectedAccountId: null, transactions: [],
+        txCurrentPage: 1, txTotalPages: 1, txLoadedAccountId: null, txLoading: false, txLoadFailed: false,
+    });
+    updateWorkspaceMode();
+    populateAccountSelectors();
+    renderPayments();
+
     const initials = state.user.name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase();
     $('user-avatar').textContent = initials;
     $('user-name-sidebar').textContent = state.user.name;
-    $('user-email-sidebar').textContent = state.user.email;
-    $('hud-user').textContent = state.user.name;
-    $('hud-token').textContent = 'Active';
-    $('hud-hmac').textContent = state.hmacSecret ? maskKey(state.hmacSecret) : 'Not set';
-    $('sys-hmac-loaded').textContent = state.hmacSecret ? '✓ Configured' : '✗ Not set';
-    $('sys-hmac-loaded').style.color = state.hmacSecret ? '#4ADE80' : '#F87171';
+    $('profile-mode').textContent = 'Signed in';
 
-    // Boot systems
-    startHealthPolling();
     loadAccounts();
     navigate('overview');
     generateIdempotencyKey();
 
-    toast(`Welcome, ${state.user.name}`, 'success');
+    toast(`Authenticated as ${state.user.name}`, 'success');
 }
 
 function logout() {
     if (state.token) {
         apiFetch('/auth/logout', { method: 'POST', auth: true }).catch(() => {});
     }
-    clearInterval(state.healthPollTimer);
-    Object.assign(state, { token: null, hmacSecret: null, user: null, accounts: [], selectedAccountId: null, transactions: [], newTxBuffer: [] });
-
-    $('app-shell').style.display = 'none';
-    $('login-screen').style.display = 'flex';
+    state.token = null;
+    state.user = null;
+    state.demoRecipient = null;
+    state.transferInFlight = false;
+    transferReset();
+    showSampleWorkspace();
     $('login-email').value = '';
     $('login-password').value = '';
-    $('login-hmac').value = '';
-    toast('Signed out successfully.', 'info');
+    $('login-btn').disabled = false;
+    $('login-btn').textContent = 'Sign in';
+    toast('Signed out.', 'info');
+}
+
+function updateWorkspaceMode() {
+    $('sample-tag').hidden = !state.preview;
+    $('sign-in').hidden = !state.preview;
+    $('sign-out').hidden = state.preview;
+    $('account-selector').hidden = state.preview;
+    $('tx-filter-status').value = '';
+    state.txStatusFilter = '';
+}
+
+function showSampleWorkspace() {
+    const { wallet, transactions } = sampleWorkspace();
+    Object.assign(state, {
+        preview: true, accounts: [wallet], selectedAccountId: wallet.id, transactions,
+        txCurrentPage: 1, txTotalPages: 1, txLoadedAccountId: wallet.id, txLoading: false, txLoadFailed: false,
+    });
+    $('user-avatar').textContent = 'SP';
+    $('user-name-sidebar').textContent = 'Sample workspace';
+    $('profile-mode').textContent = 'Read-only preview';
+    updateWorkspaceMode();
+    navigate('overview');
+    renderPayments();
+}
+
+function renderPayments() {
+    renderLedgerOverview();
+    renderLedgerFull();
+    updatePagination();
+    updatePaymentMetrics();
+    updateStatusDistribution();
+    updatePaymentActivity();
+    updateRiskAlerts();
 }
 
 /* ─── Account Loading ─────────────────────────────────────────────────────── */
 async function loadAccounts() {
-    let discovered = [];
+    const token = state.token;
     try {
         const res = await apiFetch('/accounts', { auth: true });
+        if (token !== state.token) return;
+        state.demoRecipient = res.demo_recipient ?? null;
         if (res.data && Array.isArray(res.data)) {
-            discovered = res.data.map(a => ({
-                id: a.id,
-                balance: a.balance,
-                currency: a.currency,
-                is_active: a.is_active,
+            state.accounts = res.data.map(a => ({
+                id: a.id, balance: a.balance, currency: a.currency, is_active: a.is_active,
             }));
         }
     } catch (err) {
-        console.warn('Failed to load accounts via /accounts endpoint, checking session user:', err);
+        if (token !== state.token) return;
+        console.warn('Account load failed:', err);
         if (state.user?.accounts && Array.isArray(state.user.accounts)) {
-            discovered = state.user.accounts.map(a => ({
-                id: a.id,
-                balance: a.balance,
-                currency: a.currency,
-                is_active: a.is_active,
+            state.accounts = state.user.accounts.map(a => ({
+                id: a.id, balance: a.balance, currency: a.currency, is_active: a.is_active,
             }));
         }
     }
 
-    state.accounts = discovered;
-
     populateAccountSelectors();
-    if (discovered.length > 0) {
-        selectAccount(discovered[0].id);
-    }
+    if (state.accounts.length > 0) selectAccount(state.accounts[0].id);
+    else renderPayments();
 }
 
 function populateAccountSelectors() {
     const sel = $('account-selector');
     const tfSel = $('tf-sender');
-    if (!sel) return;
+    const demoButton = $('tf-demo-recipient');
+    const recipient = state.demoRecipient;
+    demoButton.hidden = !recipient ||
+        !state.accounts.some(account => account.is_active && account.currency === recipient.currency);
+    demoButton.textContent = recipient ? `Send to ${recipient.name}` : '';
 
     if (state.accounts.length === 0) {
-        sel.innerHTML = '<option value="">No accounts found</option>';
-        if (tfSel) tfSel.innerHTML = '<option value="">No accounts found</option>';
+        if (sel) sel.innerHTML = '<option value="">No accounts</option>';
+        if (tfSel) tfSel.innerHTML = '<option value="">No accounts</option>';
         return;
     }
 
     const opts = state.accounts.map(a =>
-        `<option value="${a.id}">${a.id} — ${fmt(a.balance, a.currency)} (${a.currency})${!a.is_active ? ' [inactive]' : ''}</option>`
+        `<option value="${a.id}">${truncId(a.id)} · ${fmt(a.balance, a.currency)}${!a.is_active ? ' [inactive]' : ''}</option>`
     ).join('');
 
-    sel.innerHTML = opts;
-    if (tfSel) tfSel.innerHTML = opts;
+    for (const select of [sel, tfSel]) {
+        if (!select) continue;
+        const selected = select.value;
+        select.innerHTML = opts;
+        if (state.accounts.some(account => account.id === selected)) select.value = selected;
+    }
 }
 
 function selectAccount(id) {
-    state.selectedAccountId = id;
-    const acc = state.accounts.find(a => a.id == id);
-    if (acc) {
-        const el = $('kpi-balance');
-        if (el) { el.textContent = fmt(acc.balance, acc.currency); el.classList.add('tabular-nums'); }
-        const sub = $('kpi-balance-sub');
-        if (sub) sub.textContent = `Account #${acc.id} · ${acc.currency}${!acc.is_active ? ' · Inactive' : ''}`;
+    if (state.selectedAccountId !== id) {
+        state.transactions = [];
+        state.txCurrentPage = 1;
+        state.txTotalPages = 1;
+        state.txLoadedAccountId = null;
     }
+    state.selectedAccountId = id;
     loadTransactions();
 }
 
 /* ─── Transactions ────────────────────────────────────────────────────────── */
 async function loadTransactions(page = 1) {
-    if (!state.selectedAccountId) return;
-    state.txCurrentPage = page;
+    if (!state.token || !state.selectedAccountId) return;
+    const accountId = state.selectedAccountId;
+    const token = state.token;
+    const requestId = ++state.txLoadId;
+    state.txLoading = true;
+    state.txLoadFailed = false;
+    if (state.txLoadedAccountId !== accountId) renderPayments();
 
     try {
         const data = await apiFetch(
-            `/accounts/${state.selectedAccountId}/transactions?per_page=20&page=${page}`,
+            `/accounts/${accountId}/transactions?per_page=20&page=${page}`,
             { auth: true }
         );
+        if (requestId !== state.txLoadId || token !== state.token) return;
+        state.txCurrentPage = data.data?.current_page ?? page;
+        state.txLoadedAccountId = accountId;
         state.transactions = data.data?.data || [];
         state.txTotalPages = data.data?.last_page || 1;
 
-        renderLedgerOverview();
-        renderLedgerFull();
-        updatePagination();
-
-        // Update 24h volume
-        const volume = state.transactions
-            .filter(tx => {
-                const d = new Date(tx.created_at);
-                return Date.now() - d.getTime() < 86400000 && tx.status === 'completed';
-            })
-            .reduce((sum, tx) => sum + parseFloat(tx.amount), 0);
-
-        const volEl = $('kpi-volume');
-        if (volEl) volEl.textContent = fmt(volume, 'USD');
-        const volSub = $('kpi-volume-sub');
-        if (volSub) volSub.textContent = `${state.transactions.filter(t => t.status === 'completed').length} completed transactions`;
-
     } catch (err) {
+        if (requestId !== state.txLoadId || token !== state.token) return;
+        state.txLoadFailed = true;
         toast('Failed to load transactions: ' + err.message, 'error');
+    } finally {
+        if (requestId === state.txLoadId && token === state.token) {
+            state.txLoading = false;
+            renderPayments();
+        }
+    }
+}
+
+function updatePaymentMetrics() {
+    const txs = state.transactions;
+    const completed = txs.filter(t => t.status === 'completed');
+    const failed = txs.filter(t => t.status === 'failed');
+    const totalCount = txs.length;
+
+    const wallet = state.accounts.find(account => account.id === state.selectedAccountId);
+    const currency = wallet?.currency;
+    $('kpi-balance').textContent = wallet ? fmt(wallet.balance, currency) : '—';
+    $('kpi-balance-sub').textContent = wallet
+        ? `${currency} · ${state.preview ? 'Sample wallet' : 'Selected wallet'}`
+        : 'Select a wallet';
+    const hasData = Boolean(currency && state.txLoadedAccountId === state.selectedAccountId);
+    const scope = state.preview ? 'Completed sample payments' : hasData
+        ? `Completed payments · page ${state.txCurrentPage}`
+        : state.txLoadFailed ? 'Transaction history unavailable' : currency ? 'Loading transactions…' : 'Select a wallet';
+    const cents = completed.reduce((sum, { amount }) => {
+        const [whole, fraction = ''] = String(amount).split('.');
+        return sum + BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+    }, 0n);
+    const volume = `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
+    $('kpi-volume').textContent = hasData ? fmt(volume, currency) : '—';
+    $('kpi-volume-sub').textContent = scope;
+    $('kpi-ops-count').textContent = hasData ? totalCount : '—';
+    $('kpi-ops-sub').textContent = hasData ? `${completed.length} completed · ${failed.length} failed` : scope;
+}
+
+function updateStatusDistribution() {
+    const body = $('status-dist-body');
+    const source = $('status-dist-source');
+    if (!body) return;
+
+    const txs = state.transactions;
+    if (source) source.textContent = `${txs.length} transactions · page ${state.txCurrentPage}`;
+    if (txs.length === 0) {
+        body.innerHTML = '<p class="state-empty">No transaction data.</p>';
+        return;
+    }
+
+
+    // Count by status
+    const statusMap = Object.create(null);
+    txs.forEach(tx => {
+        statusMap[tx.status] = (statusMap[tx.status] || 0) + 1;
+    });
+
+    const total = txs.length;
+    const statusConfig = {
+        completed:  { label: 'Completed', color: '#10B981' },
+        processing: { label: 'Processing', color: '#3B82F6' },
+        pending:    { label: 'Pending', color: '#F59E0B' },
+        failed:     { label: 'Failed', color: '#EF4444' },
+        reversed:   { label: 'Reversed', color: '#8B5CF6' },
+    };
+
+    // Sort by count descending
+    const sorted = Object.entries(statusMap).sort((a, b) => b[1] - a[1]);
+
+    body.innerHTML = sorted.map(([status, count]) => {
+        const cfg = statusConfig[status] || { label: 'Unknown', color: '#64748B' };
+        const pct = ((count / total) * 100).toFixed(1);
+        return `<div class="status-dist-row">
+            <span class="status-dist-label">${cfg.label}</span>
+            <div class="status-dist-bar-track">
+                <div class="status-dist-bar-fill" style="width:${pct}%;background:${cfg.color};"></div>
+            </div>
+            <span class="status-dist-count">${count}</span>
+            <span class="status-dist-pct">${pct}%</span>
+        </div>`;
+    }).join('');
+}
+
+function updatePaymentActivity() {
+    const wallet = state.accounts.find(account => account.id === state.selectedAccountId);
+    $('activity-source').textContent = state.preview ? 'Completed sample payments · USD'
+        : wallet ? `Completed payments on ledger page ${state.txCurrentPage} · ${wallet.currency}`
+            : 'Completed payments for your selected wallet';
+    if (!state.transactions.length && (state.txLoading || state.txLoadFailed)) {
+        $('activity-chart').innerHTML = `<p class="state-empty">${state.txLoading ? 'Loading payment activity…' : 'Payment activity unavailable.'}</p>`;
+        return;
+    }
+    renderActivity($('activity-chart'), state.transactions, wallet, Number($('activity-range').value), fmt);
+}
+
+function updateRiskAlerts() {
+    const exceptions = state.transactions.filter(tx => tx.status === 'failed' || tx.status === 'reversed');
+    const review = state.preview ? state.transactions.find(tx => tx.status === 'pending') : null;
+    const alerts = [];
+    if (review) alerts.push(['Review', 'warning', 'Unusual transfer pattern', 'Sample fraud signal · outgoing payment', review]);
+    for (const tx of exceptions) {
+        alerts.push([
+            tx.status === 'failed' ? 'Failed' : 'Reversed', 'danger',
+            tx.status === 'failed' ? 'Payment failed' : 'Payment reversed',
+            state.preview ? 'Sample payment exception' : `${fmt(tx.amount, tx.currency)} · ${fmtDateShort(tx.created_at)}`, tx,
+        ]);
+    }
+
+    const source = state.preview ? 'Sample alerts and fraud signals' : 'Payment exceptions · fraud feed unavailable';
+    $('risk-source').textContent = source;
+    $('security-monitor-source').textContent = source;
+    for (const [id, limit] of [['risk-alerts', 2], ['security-monitor-alerts', alerts.length]]) {
+        $(id).innerHTML = alerts.length ? alerts.slice(0, limit).map(([status, tone, title, detail, tx]) => `
+            <button type="button" class="risk-alert" data-detail="${escapeHtml(tx.id)}">
+                <span class="alert-dot badge-${tone}" aria-hidden="true">${tone === 'warning' ? '!' : '×'}</span>
+                <span class="alert-copy"><strong>${title}</strong><small>${escapeHtml(detail)}</small></span>
+                <span class="badge badge-${tone}">${status}</span>
+            </button>`).join('') : `<p class="risk-empty">${state.txLoadFailed ? 'Payment exceptions unavailable.'
+                : state.txLoading ? 'Checking payment exceptions…'
+                : state.txLoadedAccountId ? 'No failed or reversed payments on this page.' : 'Select a wallet to review payment exceptions.'}</p>`;
     }
 }
 
 function renderLedgerOverview() {
     const tbody = $('ledger-overview-body');
-    if (!tbody) return;
-
-    if (state.transactions.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#334155;padding:32px;">No transactions found.</td></tr>';
+    $('recent-source').textContent = state.preview ? 'Latest activity in the sample wallet'
+        : state.txCurrentPage > 1 ? `Selected wallet · ledger page ${state.txCurrentPage}` : 'Latest activity for your selected wallet';
+    if (!state.transactions.length) {
+        const message = state.txLoadFailed ? 'Transaction history unavailable.' : state.txLoading
+            ? 'Loading transactions…' : state.selectedAccountId ? 'No transactions yet.' : 'Select a wallet to see its activity.';
+        tbody.innerHTML = `<tr><td colspan="4" class="state-empty">${message}</td></tr>`;
         return;
     }
 
-    const rows = state.transactions.slice(0, 15).map(tx => {
-        const isSender = tx.sender_id == state.selectedAccountId;
-        const typeHtml = isSender
-            ? `<span style="display:inline-flex;align-items:center;gap:4px;color:#F87171;font-size:12px;font-weight:500;"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>Sent</span>`
-            : `<span style="display:inline-flex;align-items:center;gap:4px;color:#4ADE80;font-size:12px;font-weight:500;"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="17" y1="7" x2="7" y2="17"/><polyline points="17 17 7 17 7 7"/></svg>Received</span>`;
-
+    tbody.innerHTML = state.transactions.slice(0, 5).map(tx => {
+        const isSender = tx.sender_id === state.selectedAccountId;
         return `<tr>
-            <td><code class="font-mono" style="font-size:11px;color:#60A5FA;">#${tx.id}</code></td>
-            <td>${typeHtml}</td>
-            <td class="tabular-nums" style="font-weight:600;color:${isSender ? '#F87171' : '#4ADE80'};">${isSender ? '-' : '+'}${fmt(tx.amount, tx.currency)}</td>
+            <td><button type="button" class="payment-detail" data-detail="${escapeHtml(tx.id)}">
+                <span class="payment-direction ${isSender ? 'is-outgoing' : 'is-incoming'}" aria-hidden="true">${isSender ? '↗' : '↙'}</span>
+                <span><strong>${escapeHtml(tx.counterparty ?? (isSender ? 'Outgoing transfer' : 'Incoming transfer'))}</strong>
+                <small class="recent-id">${escapeHtml(txDisplayId(tx.id))}</small>
+                <small class="recent-mobile-date">${fmtDateShort(tx.created_at)}</small></span>
+            </button></td>
+            <td class="recent-date">${fmtDateShort(tx.created_at)}</td>
             <td>${statusBadge(tx.status)}</td>
-            <td style="font-size:12px;color:#475569;white-space:nowrap;">${fmtDate(tx.created_at)}</td>
+            <td class="recent-amount ${!isSender && tx.status === 'completed' ? 'is-credit' : ''}">${isSender ? '−' : '+'}${fmt(tx.amount, tx.currency)}</td>
         </tr>`;
     }).join('');
-    tbody.innerHTML = rows;
 }
 
 function renderLedgerFull() {
@@ -378,45 +526,40 @@ function renderLedgerFull() {
     if (state.txStatusFilter) txs = txs.filter(t => t.status === state.txStatusFilter);
 
     if (txs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:#334155;padding:40px;">No transactions match the current filter.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="state-empty">No transactions match the filter</td></tr>';
         return;
     }
 
-    tbody.innerHTML = txs.map(tx => `<tr>
+    tbody.innerHTML = txs.map(tx => `<tr >
         <td>
-            <button onclick="copyToClipboard('${tx.id}')" title="Copy ID" style="background:none;border:none;cursor:pointer;padding:2px 4px;border-radius:4px;" aria-label="Copy transaction ID ${tx.id}">
-                <code class="font-mono" style="font-size:11px;color:#60A5FA;">#${tx.id}</code>
+            <button type="button" class="table-details" data-detail="${escapeHtml(tx.id)}" aria-label="View details for ${escapeHtml(txDisplayId(tx.id))}">
+                <code class="text-mono" style="color:var(--color-sp-info);">${txDisplayId(tx.id)}</code>
             </button>
         </td>
-        <td class="font-mono" style="font-size:12px;color:#475569;">${tx.sender_id}</td>
-        <td class="font-mono" style="font-size:12px;color:#475569;">${tx.receiver_id}</td>
-        <td class="tabular-nums" style="font-weight:600;color:#F8FAFC;">${fmt(tx.amount, tx.currency)}</td>
-        <td style="font-size:12px;color:#94A3B8;">${tx.currency}</td>
+        <td class="text-mono text-meta">${truncId(tx.sender_id)}</td>
+        <td class="text-mono text-meta">${truncId(tx.receiver_id)}</td>
+        <td class="tabular-nums" style="font-weight:600;color:var(--color-sp-text);">${fmt(tx.amount, tx.currency)}</td>
+        <td class="text-meta">${tx.currency}</td>
         <td>${statusBadge(tx.status)}</td>
         <td>
-            <button onclick="copyToClipboard('${tx.idempotency_key}')" title="Copy key" style="background:none;border:none;cursor:pointer;" aria-label="Copy idempotency key">
-                <code class="font-mono" style="font-size:10px;color:#334155;padding:2px 6px;background:rgba(255,255,255,0.04);border-radius:4px;">${tx.idempotency_key ? tx.idempotency_key.slice(0, 8) + '…' : '—'}</code>
+            <button data-copy="${escapeHtml(tx.idempotency_key ?? '')}" onclick="event.stopPropagation();window.SP.copyToClipboard(this.dataset.copy)" title="Copy key" style="background:none;border:none;cursor:pointer;" aria-label="Copy idem key">
+                <code class="text-mono" style="font-size:0.5625rem;background:var(--color-sp-elevated);padding:1px 4px;border-radius:2px;color:var(--color-sp-text-4);">${escapeHtml(idemDisplayId(tx.idempotency_key))}</code>
             </button>
         </td>
-        <td style="font-size:12px;color:#475569;white-space:nowrap;">${fmtDate(tx.created_at)}</td>
+        <td class="text-meta" style="white-space:nowrap;">${fmtDateShort(tx.created_at)}</td>
     </tr>`).join('');
 }
 
 function statusBadge(status) {
     const map = {
-        completed: 'badge-success',
-        pending:   'badge-pending',
-        failed:    'badge-failed',
-        conflict:  'badge-conflict',
+        completed:  ['badge-success', '✓'],
+        processing: ['badge-info', '⟳'],
+        pending:    ['badge-warning', '○'],
+        failed:     ['badge-danger', '✕'],
+        reversed:   ['badge-purple', '↩'],
     };
-    const cls = map[status] || 'badge-active';
-    const icons = {
-        completed: '●',
-        pending:   '○',
-        failed:    '✕',
-        conflict:  '!',
-    };
-    return `<span class="badge ${cls}">${icons[status] || '?'} ${status}</span>`;
+    const [cls] = Object.hasOwn(map, status) ? map[status] : ['badge-neutral'];
+    return `<span class="badge payment-status ${cls}">${escapeHtml(status)}</span>`;
 }
 
 function filterTransactions() {
@@ -432,248 +575,502 @@ function updatePagination() {
 
 function txPrevPage() { if (state.txCurrentPage > 1) loadTransactions(state.txCurrentPage - 1); }
 function txNextPage() { if (state.txCurrentPage < state.txTotalPages) loadTransactions(state.txCurrentPage + 1); }
-function refreshLedger() { loadTransactions(state.txCurrentPage); toast('Ledger refreshed', 'info', 2000); }
-
-function loadNewTransactions() {
-    $('ledger-new-pill').style.display = 'none';
-    state.newTxBuffer = [];
-    refreshLedger();
+function refreshLedger() {
+    if (state.preview) {
+        toast('Showing sample transactions.');
+        return;
+    }
+    loadTransactions(state.txCurrentPage);
 }
 
-/* ─── Navigation ─────────────────────────────────────────────────────────── */
+/* ─── Throughput Chart (DEMO TELEMETRY) ───────────────────────────────────── */
+function generateDemoTelemetry(range) {
+    // Deterministic seed-based generation — stable across renders
+    const seed = range === '1h' ? 42 : range === '24h' ? 137 : 311;
+    const points = range === '1h' ? 60 : range === '24h' ? 96 : 168;
+
+    function seededRandom(s) {
+        let x = Math.sin(s) * 10000;
+        return x - Math.floor(x);
+    }
+
+    const tps = [];
+    const latency = [];
+    for (let i = 0; i < points; i++) {
+        const r1 = seededRandom(seed + i * 7);
+        const r2 = seededRandom(seed + i * 13 + 99);
+        // TPS: oscillating pattern with some variance
+        const base = 8 + 6 * Math.sin(i * 0.15) + 4 * Math.sin(i * 0.05);
+        tps.push(Math.max(0.5, base + (r1 - 0.5) * 6));
+        // Latency: correlated with TPS (higher load = higher latency)
+        const latBase = 28 + tps[i] * 1.8;
+        latency.push(Math.max(12, latBase + (r2 - 0.5) * 16));
+    }
+
+    return { tps, latency, points };
+}
+
+function renderThroughputChart() {
+    const canvas = $('throughput-chart');
+    if (!canvas) return;
+
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    ctx.scale(dpr, dpr);
+
+    const w = rect.width;
+    const h = rect.height;
+    const padL = 32, padR = 32, padT = 8, padB = 18;
+    const chartW = w - padL - padR;
+    const chartH = h - padT - padB;
+
+    const data = generateDemoTelemetry(state.telemetryRange);
+    const { tps, latency, points } = data;
+
+    const tpsMax = Math.max(...tps) * 1.2;
+    const latMax = Math.max(...latency) * 1.2;
+    const tpsAvg = tps.reduce((a, b) => a + b, 0) / tps.length;
+    const tpsPeak = Math.max(...tps);
+    const tpsCurrent = tps[tps.length - 1];
+    const p95Current = latency[latency.length - 1];
+
+    // Update labels
+    const tpsCurrentEl = $('chart-tps-current');
+    const p95CurrentEl = $('chart-p95-current');
+    const tpsPeakEl = $('chart-tps-peak');
+    const tpsAvgEl = $('chart-tps-avg');
+    if (tpsCurrentEl) tpsCurrentEl.textContent = tpsCurrent.toFixed(1);
+    if (p95CurrentEl) p95CurrentEl.textContent = `${p95Current.toFixed(0)}ms`;
+    if (tpsPeakEl) tpsPeakEl.textContent = tpsPeak.toFixed(1);
+    if (tpsAvgEl) tpsAvgEl.textContent = tpsAvg.toFixed(1);
+
+    // Clear
+    ctx.clearRect(0, 0, w, h);
+
+    // Grid
+    ctx.strokeStyle = '#1C2537';
+    ctx.lineWidth = 0.5;
+    for (let i = 0; i <= 4; i++) {
+        const y = padT + (chartH / 4) * i;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(w - padR, y);
+        ctx.stroke();
+    }
+
+    // Y-axis labels (TPS left, Latency right)
+    ctx.font = '9px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#475569';
+    ctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+        const y = padT + (chartH / 4) * i;
+        const val = tpsMax * (1 - i / 4);
+        ctx.fillText(val.toFixed(0), padL - 4, y + 3);
+    }
+    ctx.textAlign = 'left';
+    for (let i = 0; i <= 4; i++) {
+        const y = padT + (chartH / 4) * i;
+        const val = latMax * (1 - i / 4);
+        ctx.fillText(`${val.toFixed(0)}ms`, w - padR + 4, y + 3);
+    }
+
+    // TPS area fill
+    ctx.beginPath();
+    ctx.moveTo(padL, padT + chartH);
+    for (let i = 0; i < points; i++) {
+        const x = padL + (chartW / (points - 1)) * i;
+        const y = padT + chartH - (tps[i] / tpsMax) * chartH;
+        ctx.lineTo(x, y);
+    }
+    ctx.lineTo(padL + chartW, padT + chartH);
+    ctx.closePath();
+    const gradient = ctx.createLinearGradient(0, padT, 0, padT + chartH);
+    gradient.addColorStop(0, '#3B82F618');
+    gradient.addColorStop(1, '#3B82F603');
+    ctx.fillStyle = gradient;
+    ctx.fill();
+
+    // TPS line
+    ctx.beginPath();
+    ctx.strokeStyle = '#3B82F6';
+    ctx.lineWidth = 1.5;
+    ctx.lineJoin = 'round';
+    for (let i = 0; i < points; i++) {
+        const x = padL + (chartW / (points - 1)) * i;
+        const y = padT + chartH - (tps[i] / tpsMax) * chartH;
+        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Latency line
+    ctx.beginPath();
+    ctx.strokeStyle = '#F59E0B';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    for (let i = 0; i < points; i++) {
+        const x = padL + (chartW / (points - 1)) * i;
+        const y = padT + chartH - (latency[i] / latMax) * chartH;
+        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+}
+
+function setTelemetryRange(range) {
+    state.telemetryRange = range;
+    // Update active button
+    document.querySelectorAll('.telemetry-range-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.range === range);
+    });
+    renderThroughputChart();
+}
+
+/* ─── Transaction Detail Drawer ───────────────────────────────────────────── */
+function openTxDetail(txId) {
+    const tx = state.transactions.find(t => t.id === txId);
+    if (!tx) return;
+
+    const isSender = tx.sender_id == state.selectedAccountId;
+    const content = $('detail-drawer-content');
+
+    content.innerHTML = `
+        <!-- Header -->
+        <div class="detail-section">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                <span style="font-size:1.125rem;font-weight:700;color:${isSender ? 'var(--color-sp-danger)' : 'var(--color-sp-success)'};">
+                    ${isSender ? '-' : '+'}${fmt(tx.amount, tx.currency)}
+                </span>
+                ${statusBadge(tx.status)}
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">Transaction ID</span>
+                <button onclick="window.SP.copyToClipboard('${tx.id}')" style="background:none;border:none;cursor:pointer;padding:0;" title="Copy">
+                    <code class="text-mono" style="color:var(--color-sp-info);font-size:0.625rem;">${tx.id}</code>
+                </button>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">Created</span>
+                <span class="detail-value">${fmtDate(tx.created_at)}</span>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">Currency</span>
+                <span class="detail-value">${tx.currency}</span>
+            </div>
+        </div>
+
+        <!-- Accounts -->
+        <div class="detail-section">
+            <div class="text-section" style="margin-bottom:6px;">Accounts</div>
+            <div class="detail-row">
+                <span class="detail-label">Sender</span>
+                <button onclick="window.SP.copyToClipboard('${tx.sender_id}')" style="background:none;border:none;cursor:pointer;padding:0;" title="Copy">
+                    <code class="text-mono" style="font-size:0.625rem;color:var(--color-sp-text-2);">${tx.sender_id}</code>
+                </button>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">Receiver</span>
+                <button onclick="window.SP.copyToClipboard('${tx.receiver_id}')" style="background:none;border:none;cursor:pointer;padding:0;" title="Copy">
+                    <code class="text-mono" style="font-size:0.625rem;color:var(--color-sp-text-2);">${tx.receiver_id}</code>
+                </button>
+            </div>
+        </div>
+
+        <!-- Security -->
+        <div class="detail-section">
+            <div class="text-section" style="margin-bottom:6px;">Security & Integrity</div>
+            <div class="detail-row">
+                <span class="detail-label">Idempotency Key</span>
+                <button data-copy="${escapeHtml(tx.idempotency_key ?? '')}" onclick="window.SP.copyToClipboard(this.dataset.copy)" style="background:none;border:none;cursor:pointer;padding:0;" title="Copy">
+                    <code class="text-mono" style="font-size:0.625rem;color:var(--color-sp-text-2);overflow-wrap:anywhere;">${escapeHtml(tx.idempotency_key || '—')}</code>
+                </button>
+            </div>
+            ${tx.payload_hash ? `<div class="detail-row">
+                <span class="detail-label">Payload Hash</span>
+                <code class="text-mono text-meta" style="font-size:0.5625rem;">${tx.payload_hash.slice(0, 16)}…</code>
+            </div>` : ''}
+            <div class="detail-row">
+                <span class="detail-label">HMAC Signature</span>
+                ${tx.signature ? `<span class="badge badge-success">✓ Signed</span>` :
+                    `<span class="text-meta" style="font-size:0.625rem;">Bearer auth (no HMAC)</span>`}
+            </div>
+        </div>
+
+        ${tx.updated_at ? `<div class="detail-section detail-row">
+            <span class="detail-label">Record updated</span>
+            <span class="detail-value">${fmtDate(tx.updated_at)}</span>
+        </div>` : ''}
+
+        ${tx.failure_reason ? `
+        <div class="detail-section">
+            <div class="text-section" style="margin-bottom:6px;">Failure</div>
+            <div style="padding:6px 8px;background:var(--color-sp-danger-soft);border:1px solid #EF444420;border-radius:4px;font-size:0.75rem;color:var(--color-sp-danger);">
+                ${escapeHtml(tx.failure_reason)}
+            </div>
+        </div>` : ''}
+    `;
+
+    if (!$('detail-drawer').open) $('detail-drawer').showModal();
+}
+
+function closeDrawer() {
+    $('detail-drawer').close();
+}
+
+/* ─── Navigation ──────────────────────────────────────────────────────────── */
 function navigate(viewId) {
-    const views = ['overview', 'transactions', 'transfer', 'system'];
-    views.forEach(v => {
+    if (viewId === 'transfer' && state.preview) {
+        openLogin();
+        return;
+    }
+    const views = {
+        overview: 'Overview', transactions: 'Transactions', transfer: 'Transfers',
+        security: 'Security center', system: 'System health',
+    };
+    if (!Object.hasOwn(views, viewId)) return;
+    Object.keys(views).forEach(v => {
         const el = $(`view-${v}`);
         if (el) el.style.display = v === viewId ? '' : 'none';
         const navBtn = $(`nav-${v}`);
-        if (navBtn) navBtn.classList.toggle('active', v === viewId);
+        if (navBtn) {
+            navBtn.classList.toggle('active', v === viewId);
+            if (v === viewId) navBtn.setAttribute('aria-current', 'page');
+            else navBtn.removeAttribute('aria-current');
+        }
     });
     state.currentView = viewId;
 
-    if (viewId === 'transactions') {
-        renderLedgerFull();
-    }
-    if (viewId === 'transfer') {
-        populateAccountSelectors();
-        generateIdempotencyKey();
-    }
+    $('current-location').textContent = views[viewId];
+    $('content-area').scrollTop = 0;
+    if (viewId === 'system') renderThroughputChart();
+    if (viewId === 'transactions') renderLedgerFull();
+    if (viewId === 'overview' && !state.preview && state.txCurrentPage > 1) loadTransactions(1);
+    if (viewId === 'transfer') { populateAccountSelectors(); generateIdempotencyKey(); }
+
+    closeMobileMenu();
 }
 
-/* ─── Transfer Flow State Machine ────────────────────────────────────────── */
+/* ─── Transfer Flow ───────────────────────────────────────────────────────── */
 function generateIdempotencyKey() {
-    const key = crypto.randomUUID();
     const el = $('tf-idem-key');
-    if (el) el.value = key;
+    if (el) el.value = crypto.randomUUID();
 }
 
 function regenIdempotencyKey() {
     generateIdempotencyKey();
-    toast('New idempotency key generated', 'info', 2000);
+    toast('Idempotency key regenerated', 'info', 1500);
 }
 
-async function transferReview() {
-    const errEl = $('transfer-draft-error');
-    errEl.style.display = 'none';
+function useDemoRecipient() {
+    const recipient = state.demoRecipient;
+    const sender = state.accounts.find(account => account.is_active && account.currency === recipient?.currency);
+    if (!sender) return;
 
-    const senderId = $('tf-sender').value;
-    const receiverId = $('tf-receiver').value.trim();
-    const amount = parseFloat($('tf-amount').value);
-    const currency = $('tf-currency').value;
-    const idemKey = $('tf-idem-key').value;
+    $('tf-sender').value = sender.id;
+    $('tf-receiver').value = recipient.id;
+    $('tf-currency').value = recipient.currency;
+    if (!$('tf-amount').value) $('tf-amount').value = '10.00';
+    $('tf-amount').focus();
+}
 
-    if (!senderId) return showDraftError('Please select a sender account.');
-    if (!receiverId) return showDraftError('Please enter a receiver account ID.');
-    if (isNaN(amount) || amount <= 0) return showDraftError('Please enter a valid amount greater than 0.');
-    if (!idemKey) return showDraftError('Idempotency key missing. Please regenerate.');
+function transferReview() {
+    $('transfer-draft-error').style.display = 'none';
+    const payload = {
+        sender_account_id: $('tf-sender').value,
+        receiver_account_id: $('tf-receiver').value.trim().toLowerCase(),
+        amount: $('tf-amount').value.trim(),
+        currency: $('tf-currency').value,
+        idempotency_key: $('tf-idem-key').value,
+    };
 
-    if (!state.hmacSecret) {
-        toast('⚠ HMAC secret not configured. Transfer signing will fail.', 'warning', 6000);
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuid.test(payload.sender_account_id)) return showDraftError('Select a valid sender account.');
+    if (!uuid.test(payload.receiver_account_id)) return showDraftError('Receiver must be a valid UUID.');
+    if (payload.sender_account_id.toLowerCase() === payload.receiver_account_id) {
+        return showDraftError('Sender and receiver must differ.');
     }
+    if (!/^\d+(\.\d{1,2})?$/.test(payload.amount) || Number(payload.amount) < 0.01 || Number(payload.amount) > 999999999.99) {
+        return showDraftError('Enter an amount from 0.01 to 999,999,999.99 with up to two decimal places.');
+    }
+    if (!payload.idempotency_key) return showDraftError('Idempotency key missing.');
 
-    // Show review step
+    const demo = state.demoRecipient?.id === payload.receiver_account_id &&
+        state.demoRecipient.currency === payload.currency;
+    state.transfer = { payload, demo, attempts: {}, receipt: null, balanceBefore: null };
+    renderTransferDetails($('transfer-review-details'), [
+        ['Sender', payload.sender_account_id],
+        ['Receiver', demo ? `${state.demoRecipient.name} (${payload.receiver_account_id})` : payload.receiver_account_id],
+        ['Amount', fmt(payload.amount, payload.currency)],
+        ['Idempotency key', payload.idempotency_key],
+    ]);
     showStep(2);
-
-    // Build review details
-    const detailsEl = $('transfer-review-details');
-    const rows = [
-        ['Sender Account', `#${senderId}`],
-        ['Receiver Account', `#${receiverId}`],
-        ['Amount', `${fmt(amount, currency)}`],
-        ['Currency', currency],
-        ['Idempotency Key', idemKey],
-    ];
-    detailsEl.innerHTML = rows.map(([label, value]) => `
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span style="font-size:13px;color:#475569;">${label}</span>
-            <span class="font-mono" style="font-size:13px;color:#F8FAFC;font-weight:600;">${value}</span>
-        </div>
-    `).join('');
-
-    // Compute HMAC preview
-    const body = JSON.stringify({
-        sender_account_id: parseInt(senderId),
-        receiver_account_id: parseInt(receiverId),
-        amount,
-        currency,
-        idempotency_key: idemKey,
-    });
-
-    const hmacEl = $('hmac-preview');
-    if (state.hmacSecret) {
-        try {
-            const sig = await hmacSign(body);
-            hmacEl.textContent = sig;
-            hmacEl.style.color = '#4ADE80';
-        } catch {
-            hmacEl.textContent = 'Failed to compute signature';
-            hmacEl.style.color = '#F87171';
-        }
-    } else {
-        hmacEl.textContent = '⚠ HMAC secret not configured — request will be rejected by the server.';
-        hmacEl.style.color = '#FCD34D';
-    }
+    $('transfer-confirm-btn').focus();
 }
 
-function transferBack() { showStep(1); }
+function transferBack() {
+    state.transfer = null;
+    showStep(1);
+    $('tf-sender').focus();
+}
 
-async function transferSubmit() {
-    const senderId = parseInt($('tf-sender').value);
-    const receiverId = parseInt($('tf-receiver').value.trim());
-    const amount = parseFloat($('tf-amount').value);
-    const currency = $('tf-currency').value;
-    const idemKey = $('tf-idem-key').value;
+function transferSubmit() {
+    if (state.transfer && !state.transfer.attempts.original) sendTransfer('original');
+}
 
+function transferRetry() {
+    if (state.transfer?.attempts.original) sendTransfer('retry');
+}
+
+function transferConflict() {
+    const transfer = state.transfer;
+    if (transfer?.demo && replayMatchesReceipt(transfer)) sendTransfer('conflict');
+}
+
+function replayMatchesReceipt(transfer) {
+    return transfer.attempts.retry?.replayed === true;
+}
+
+async function sendTransfer(kind) {
+    if (!state.token || !state.transfer || state.transferInFlight) return;
+    const token = state.token;
+    const transfer = state.transfer;
+    const originalPayload = transfer.payload;
+    // The conflict probe varies only the amount and runs after a confirmed replay.
+    const payload = kind === 'conflict'
+        ? { ...originalPayload, amount: Number(originalPayload.amount) === 1 ? '2.00' : '1.00' }
+        : originalPayload;
+
+    state.transferInFlight = true;
     showStep(3);
-
-    const steps = [
-        { label: 'Request Created', status: 'done' },
-        { label: 'Idempotency Key Locked', status: 'active' },
-        { label: 'Server Signature Verified', status: 'pending' },
-        { label: 'Transfer Authorized', status: 'pending' },
-    ];
-
-    renderProcessingSteps(steps);
-
-    await sleep(400);
-    steps[1].status = 'done';
-    steps[2].status = 'active';
-    renderProcessingSteps(steps);
+    const status = $('transfer-processing-label');
+    status.textContent = kind === 'original' ? 'Reading sender balance…' : 'Waiting for the transfer API…';
 
     try {
-        await sleep(300);
-        steps[2].status = 'done';
-        steps[3].status = 'active';
-        renderProcessingSteps(steps);
+        if (kind === 'original') transfer.balanceBefore = await readSenderBalance(payload.sender_account_id);
+        if (token !== state.token) return;
+        status.textContent = 'Waiting for the transfer API…';
 
-        const result = await apiFetch('/transfers', {
-            method: 'POST',
-            hmac: true,
-            body: {
-                sender_account_id: senderId,
-                receiver_account_id: receiverId,
-                amount,
-                currency,
-                idempotency_key: idemKey,
-            },
-        });
-
-        steps[3].status = 'done';
-        renderProcessingSteps(steps);
-        await sleep(400);
-
-        showTransferResult('success', result.data);
-        refreshLedger();
-        // Refresh balance
-        const acc = state.accounts.find(a => a.id == senderId);
-        if (acc) {
-            const fresh = await apiFetch(`/accounts/${senderId}/balance`, { auth: true });
-            if (fresh.data) {
-                acc.balance = fresh.data.balance;
-                populateAccountSelectors();
-                if (state.selectedAccountId == senderId) selectAccount(senderId);
-            }
+        let attempt;
+        try {
+            const { data, httpStatus } = await apiFetch('/transfers', {
+                method: 'POST', body: payload, auth: true, withStatus: true,
+            });
+            const receipt = data?.transaction_id && data.idempotency_key === payload.idempotency_key ? data : null;
+            attempt = { httpStatus, receipt, message: receipt ? '' : 'The response did not contain a matching transfer receipt.' };
+        } catch (error) {
+            attempt = {
+                httpStatus: error.status,
+                errorCode: error.code,
+                message: error.status ? error.message : 'No response received. Retry the same request to check the outcome.',
+            };
         }
-        toast('Transfer completed successfully!', 'success');
 
-    } catch (err) {
-        steps[3].status = 'failed';
-        renderProcessingSteps(steps);
-        await sleep(300);
+        if (token !== state.token) return;
+        status.textContent = 'Response received. Refreshing sender balance…';
+        attempt.balance = await readSenderBalance(payload.sender_account_id);
+        attempt.amount = payload.amount;
+        if (token !== state.token) return;
 
-        if (err.code === 'IDEMPOTENCY_CONFLICT') {
-            showTransferResult('conflict', null, err.message);
-            toast('Idempotency conflict — existing transaction returned.', 'warning');
-        } else {
-            showTransferResult('error', null, err.message);
-            toast('Transfer failed: ' + err.message, 'error');
+        if (kind !== 'conflict' && attempt.receipt) {
+            attempt.replayed = transfer.receipt?.transaction_id === attempt.receipt.transaction_id;
+            transfer.receipt ??= attempt.receipt;
         }
+        transfer.attempts[kind] = attempt;
+        const sender = state.accounts.find(account => account.id === payload.sender_account_id);
+        if (sender && attempt.balance !== null) {
+            sender.balance = attempt.balance;
+            populateAccountSelectors();
+            updatePaymentMetrics();
+        }
+        showTransferResult(transfer, kind);
+        if (attempt.receipt && state.selectedAccountId === payload.sender_account_id) loadTransactions(1);
+    } finally {
+        if (token === state.token) state.transferInFlight = false;
     }
 }
 
-function renderProcessingSteps(steps) {
-    const container = $('transfer-processing-steps');
-    const icons = {
-        done:    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
-        active:  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="animation:spin 1s linear infinite"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
-        pending: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#334155" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/></svg>',
-        failed:  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#F87171" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
-    };
-    container.innerHTML = steps.map(s => `
-        <div style="display:flex;align-items:center;gap:10px;">
-            ${icons[s.status] || icons.pending}
-            <span style="font-size:13px;color:${s.status === 'done' ? '#4ADE80' : s.status === 'active' ? '#60A5FA' : s.status === 'failed' ? '#F87171' : '#334155'};font-weight:${s.status === 'active' ? '600' : '400'};">${s.label}</span>
-        </div>
-    `).join('');
+async function readSenderBalance(senderId) {
+    try {
+        const { data } = await apiFetch(`/accounts/${senderId}/balance`, { auth: true });
+        return data?.balance ?? null;
+    } catch {
+        return null;
+    }
 }
 
-function showTransferResult(type, data, errMsg) {
+function renderTransferDetails(container, rows) {
+    container.replaceChildren();
+    for (const [label, value] of rows) {
+        const row = document.createElement('div');
+        const name = document.createElement('dt');
+        const detail = document.createElement('dd');
+        name.textContent = label;
+        detail.textContent = value;
+        detail.className = 'text-mono';
+        row.append(name, detail);
+        container.append(row);
+    }
+}
+
+function showTransferResult(transfer, kind) {
+    const { attempts, payload, balanceBefore, receipt } = transfer;
+    const formatBalance = balance => balance === null ? 'Unavailable' : fmt(balance, payload.currency);
+    const details = $('transfer-receipt-details');
+    details.hidden = !receipt;
+    if (receipt) {
+        renderTransferDetails(details, [
+            ['Transaction ID', receipt.transaction_id],
+            ['Status', receipt.status],
+            ['Amount', fmt(receipt.amount, receipt.currency)],
+            ['Idempotency key', receipt.idempotency_key],
+            ['Sender balance before', formatBalance(balanceBefore)],
+        ]);
+    }
+
+    const latest = attempts[kind];
+    const confirmedConflict = latest.httpStatus === 409 && latest.errorCode === 'IDEMPOTENCY_CONFLICT';
+    let message = latest.message;
+    if (kind === 'retry' && replayMatchesReceipt(transfer)) {
+        message = 'The API returned the original transaction ID.';
+    }
+    if (kind === 'conflict' && confirmedConflict) {
+        message = 'The API rejected the changed amount for this idempotency key.';
+    }
+    if (kind === 'conflict' && latest.receipt) {
+        message = 'Unexpected response: the API accepted the changed amount.';
+    }
+    $('transfer-result-message').textContent = message;
+    $('transfer-result-title').textContent = receipt ? 'Transfer Receipt' : 'Transfer Response';
+
+    const responses = $('transfer-attempts');
+    responses.replaceChildren();
+    const labels = { original: 'Original request', retry: 'Same request', conflict: 'Changed amount' };
+    for (const [name, attempt] of Object.entries(attempts)) {
+        const item = document.createElement('li');
+        const heading = document.createElement('strong');
+        heading.textContent = labels[name];
+        const response = document.createElement('span');
+        response.className = 'text-meta';
+        const http = attempt.httpStatus ? `HTTP ${attempt.httpStatus}` : 'No response';
+        response.textContent = `${http} · ${fmt(attempt.amount, payload.currency)} · Sender balance ${formatBalance(attempt.balance)}`;
+        const outcome = document.createElement('span');
+        outcome.className = 'text-mono transfer-attempt-outcome';
+        outcome.textContent = attempt.receipt?.transaction_id ?? attempt.errorCode ?? attempt.message;
+        item.append(heading, response, outcome);
+        responses.append(item);
+    }
+
+    $('transfer-conflict').hidden = !transfer.demo || !replayMatchesReceipt(transfer);
     showStep(4);
-    const card = $('transfer-result-card');
-    if (type === 'success' && data) {
-        card.innerHTML = `
-            <div style="text-align:center;margin-bottom:24px;">
-                <div style="width:56px;height:56px;border-radius:50%;background:rgba(34,197,94,0.15);display:flex;align-items:center;justify-content:center;margin:0 auto 14px;">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#22C55E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-                </div>
-                <h2 style="font-size:18px;font-weight:700;color:#F8FAFC;margin-bottom:4px;">Transfer Successful</h2>
-                <p style="font-size:13px;color:#475569;">Your transfer has been processed and confirmed.</p>
-            </div>
-            <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px;">
-                ${[
-                    ['Transaction ID', `#${data.transaction_id}`],
-                    ['Amount', fmt(data.amount, data.currency)],
-                    ['Status', data.status],
-                    ['Idempotency Key', data.idempotency_key],
-                    ['Created At', fmtDate(data.created_at)],
-                ].map(([l,v]) => `<div style="display:flex;justify-content:space-between;"><span style="font-size:13px;color:#475569;">${l}</span><span class="font-mono" style="font-size:12px;color:#4ADE80;font-weight:600;">${v}</span></div>`).join('')}
-            </div>`;
-    } else if (type === 'conflict') {
-        card.innerHTML = `
-            <div style="text-align:center;margin-bottom:24px;">
-                <div style="width:56px;height:56px;border-radius:50%;background:rgba(168,85,247,0.15);display:flex;align-items:center;justify-content:center;margin:0 auto 14px;">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#A855F7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-                </div>
-                <h2 style="font-size:18px;font-weight:700;color:#F8FAFC;margin-bottom:4px;">Idempotency Conflict</h2>
-                <p style="font-size:13px;color:#475569;margin-bottom:8px;">${errMsg}</p>
-                <p style="font-size:12px;color:#334155;">The original transaction has been preserved. No duplicate charges occurred.</p>
-            </div>`;
-    } else {
-        card.innerHTML = `
-            <div style="text-align:center;margin-bottom:20px;">
-                <div style="width:56px;height:56px;border-radius:50%;background:rgba(239,68,68,0.15);display:flex;align-items:center;justify-content:center;margin:0 auto 14px;">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#EF4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
-                </div>
-                <h2 style="font-size:18px;font-weight:700;color:#F8FAFC;margin-bottom:4px;">Transfer Failed</h2>
-                <p style="font-size:13px;color:#F87171;">${errMsg}</p>
-            </div>`;
-    }
+    if (state.currentView === 'transfer') $('transfer-result-title').focus();
 }
+
 
 function showDraftError(msg) {
     const el = $('transfer-draft-error');
-    el.textContent = msg;
-    el.style.display = 'block';
+    el.textContent = msg; el.style.display = 'block';
 }
 
 function showStep(n) {
@@ -685,151 +1082,166 @@ function showStep(n) {
         const dot = $(`step-dot-${i}`);
         if (dot) dot.className = `step-dot ${i < n ? 'done' : i === n ? 'active' : 'pending'}`;
     });
-    $('transfer-processing-label') && ($('transfer-processing-label').textContent = 'Processing transfer...');
 }
 
 function transferReset() {
+    if (state.transferInFlight) return;
+    state.transfer = null;
     showStep(1);
     generateIdempotencyKey();
     $('transfer-draft-error').style.display = 'none';
     $('tf-receiver').value = '';
     $('tf-amount').value = '';
+    if (state.token && state.currentView === 'transfer') $('tf-sender').focus();
 }
-
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 /* ─── Command Palette ─────────────────────────────────────────────────────── */
 const PALETTE_ITEMS = [
-    { label: 'Overview',      icon: '⊞', action: () => navigate('overview') },
-    { label: 'Transactions',  icon: '↯', action: () => navigate('transactions') },
-    { label: 'New Transfer',  icon: '↓', action: () => navigate('transfer') },
-    { label: 'System Status', icon: '⬡', action: () => navigate('system') },
-    { label: 'Refresh Ledger', icon: '↺', action: () => refreshLedger() },
-    { label: 'Sign Out',      icon: '→', action: () => logout() },
+    { label: 'Overview',   icon: '⊞', action: () => navigate('overview') },
+    { label: 'Transactions',    icon: '↯', action: () => navigate('transactions') },
+    { label: 'New Transfer',    icon: '↓', action: () => navigate('transfer') },
+    { label: 'Security center', icon: '🔒', action: () => navigate('security') },
+    { label: 'System health', icon: '⬡', action: () => navigate('system') },
+    { label: 'Refresh',         icon: '↺', action: () => refreshLedger() },
+    { label: 'Sign in', icon: '→', action: openLogin, preview: true },
+    { label: 'Sign out', icon: '→', action: logout, preview: false },
 ];
 
 function openCommandPalette() {
-    $('command-palette').classList.add('open');
     $('palette-input').value = '';
     renderPaletteItems('');
-    setTimeout(() => $('palette-input').focus(), 50);
+    if (!$('command-palette').open) $('command-palette').showModal();
+    $('palette-input').focus();
 }
 
 function closeCommandPalette() {
-    $('command-palette').classList.remove('open');
-}
-
-function palettSearch(query) {
-    renderPaletteItems(query);
+    $('command-palette').close();
 }
 
 function renderPaletteItems(query) {
+    const q = query.trim().toLowerCase();
     const results = $('palette-results');
-    const q = query.toLowerCase();
-    const items = q
-        ? PALETTE_ITEMS.filter(i => i.label.toLowerCase().includes(q))
-        : PALETTE_ITEMS;
-
-    if (items.length === 0) {
-        results.innerHTML = '<div style="padding:16px 16px;font-size:13px;color:#334155;text-align:center;">No results</div>';
-        return;
+    const items = PALETTE_ITEMS.filter(item =>
+        (item.preview === undefined || item.preview === state.preview) && item.label.toLowerCase().includes(q));
+    if (q.length >= 3) {
+        for (const tx of state.transactions.filter(tx => tx.id.toLowerCase().includes(q)
+            || txDisplayId(tx.id).toLowerCase().includes(q)).slice(0, 6)) {
+            items.push({ label: txDisplayId(tx.id), icon: '↗', action: () => openTxDetail(tx.id) });
+        }
     }
-
-    results.innerHTML = items.map((item, idx) => `
-        <button role="option" class="btn-ghost" style="width:100%;justify-content:flex-start;gap:12px;border:none;padding:10px 14px;border-radius:8px;margin-bottom:2px;"
-            onclick="window.SP._paletteAction(${idx}, '${query}')">
-            <span style="font-size:16px;width:20px;text-align:center;">${item.icon}</span>
-            <span style="font-size:14px;color:#CBD5E1;">${item.label}</span>
-        </button>
-    `).join('');
+    results.replaceChildren();
+    for (const item of items) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-ghost palette-result';
+        button.textContent = `${item.icon}  ${item.label}`;
+        button.addEventListener('click', () => {
+            closeCommandPalette();
+            item.action();
+        });
+        results.append(button);
+    }
+    if (!items.length) results.innerHTML = '<p class="state-empty">No results.</p>';
 }
 
 /* ─── Mobile ──────────────────────────────────────────────────────────────── */
 function openMobileMenu() {
+    $('mobile-menu-btn').setAttribute('aria-expanded', 'true');
     $('sidebar').classList.add('mobile-open');
+    $('sidebar').querySelector('.brand-link').focus();
     $('mobile-backdrop').classList.add('open');
 }
 function closeMobileMenu() {
-    $('sidebar').classList.remove('mobile-open');
+    const sidebar = $('sidebar');
+    const menu = $('mobile-menu-btn');
+    if (sidebar.classList.contains('mobile-open') && sidebar.contains(document.activeElement)) menu.focus();
+    menu.setAttribute('aria-expanded', 'false');
+    sidebar.classList.remove('mobile-open');
     $('mobile-backdrop').classList.remove('open');
 }
 
 /* ─── Clipboard ───────────────────────────────────────────────────────────── */
 function copyToClipboard(text) {
     navigator.clipboard.writeText(text).then(() => {
-        toast(`Copied: ${String(text).slice(0, 30)}${String(text).length > 30 ? '…' : ''}`, 'info', 2000);
-    }).catch(() => toast('Copy failed', 'error', 2000));
+        toast(`Copied: ${String(text).slice(0, 20)}${String(text).length > 20 ? '…' : ''}`, 'info', 1500);
+    }).catch(() => toast('Copy failed', 'error', 1500));
 }
 
-/* ─── Account selector handler ───────────────────────────────────────────── */
+/* ─── Account Selector ────────────────────────────────────────────────────── */
 function onAccountChange(e) {
     const id = e.target.value;
-    if (id) selectAccount(parseInt(id));
+    if (id) selectAccount(id);
 }
 
-/* ─── Keyboard Shortcuts ─────────────────────────────────────────────────── */
+/* ─── Keyboard ────────────────────────────────────────────────────────────── */
 function setupKeyboard() {
     document.addEventListener('keydown', (e) => {
-        // Cmd+K / Ctrl+K — command palette
         if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
             e.preventDefault();
-            if (state.token) {
-                $('command-palette').classList.contains('open') ? closeCommandPalette() : openCommandPalette();
-            }
+            if ($('login-screen').open || $('detail-drawer').open) return;
+            $('command-palette').open ? closeCommandPalette() : openCommandPalette();
         }
-        // Escape — close palette / modals
         if (e.key === 'Escape') {
-            closeCommandPalette();
-        }
-        // T shortcut — go to transfer (when not in an input)
-        if (e.key === 't' && !e.target.closest('input,textarea,select') && state.token) {
-            navigate('transfer');
+            closeMobileMenu();
         }
     });
 }
 
-/* ─── Sidebar Toggle ─────────────────────────────────────────────────────── */
+/* ─── Sidebar Toggle ──────────────────────────────────────────────────────── */
 function setupSidebar() {
     const btn = $('sidebar-toggle');
-    if (btn) {
-        btn.addEventListener('click', () => {
-            $('sidebar').classList.toggle('collapsed');
-        });
-    }
+    btn.addEventListener('click', () => {
+        const collapsed = $('sidebar').classList.toggle('collapsed');
+        btn.setAttribute('aria-expanded', String(!collapsed));
+        btn.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+    });
 }
 
-/* ─── Login Form ─────────────────────────────────────────────────────────── */
+/* ─── Login Form ──────────────────────────────────────────────────────────── */
 function setupLoginForm() {
     const form = $('login-form');
     if (form) form.addEventListener('submit', (e) => { e.preventDefault(); login(); });
 }
 
-/* ─── Public API (window.SP) ─────────────────────────────────────────────── */
+/* ─── Window Resize (redraw chart) ────────────────────────────────────────── */
+function setupResize() {
+    let resizeTimeout;
+    window.addEventListener('resize', () => {
+        clearTimeout(resizeTimeout);
+        resizeTimeout = setTimeout(() => {
+            if (state.currentView === 'system') renderThroughputChart();
+        }, 150);
+    });
+}
+
+/* ─── Public API ──────────────────────────────────────────────────────────── */
 window.SP = {
     navigate,
+    openLogin,
     logout,
     refreshLedger,
-    loadNewTransactions,
     filterTransactions,
     txPrevPage,
     txNextPage,
     openCommandPalette,
     closeCommandPalette,
-    palettSearch,
+    paletteSearch: renderPaletteItems,
     openMobileMenu,
     closeMobileMenu,
     transferReview,
     transferBack,
     transferSubmit,
+    transferRetry,
+    transferConflict,
     transferReset,
+    useDemoRecipient,
     regenIdempotencyKey,
     generateIdempotencyKey,
     copyToClipboard,
-    _paletteAction(idx, query) {
-        const q = query.toLowerCase();
-        const items = q ? PALETTE_ITEMS.filter(i => i.label.toLowerCase().includes(q)) : PALETTE_ITEMS;
-        if (items[idx]) { items[idx].action(); closeCommandPalette(); }
-    },
+    openTxDetail,
+    closeDrawer,
+    setTelemetryRange,
+
 };
 
 /* ─── Boot ────────────────────────────────────────────────────────────────── */
@@ -837,10 +1249,25 @@ document.addEventListener('DOMContentLoaded', () => {
     setupLoginForm();
     setupKeyboard();
     setupSidebar();
+    setupResize();
 
     const accountSel = $('account-selector');
     if (accountSel) accountSel.addEventListener('change', onAccountChange);
 
-    // Immediately poll health even before login
-    pollHealth();
+    $('activity-range').addEventListener('change', updatePaymentActivity);
+    $('content-area').addEventListener('click', event => {
+        const trigger = event.target.closest('button[data-detail]');
+        if (trigger) openTxDetail(trigger.dataset.detail);
+    });
+    for (const id of ['login-screen', 'command-palette', 'detail-drawer']) {
+        const dialog = $(id);
+        dialog.addEventListener('click', event => {
+            if (event.target !== dialog) return;
+            const bounds = dialog.getBoundingClientRect();
+            if (event.clientX < bounds.left || event.clientX > bounds.right ||
+                event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
+        });
+    }
+    showSampleWorkspace();
+    startHealthPolling();
 });

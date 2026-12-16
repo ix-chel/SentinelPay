@@ -16,8 +16,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
     networks:
       - sentinelpay
 
@@ -129,7 +127,7 @@ services:
     networks:
       - sentinelpay
 
-  queue:
+  queue: &queue_service
     build:
       context: .
       dockerfile: docker/app/Dockerfile
@@ -149,6 +147,13 @@ services:
         condition: service_healthy
     networks:
       - sentinelpay
+
+  scheduler:
+    <<: *queue_service
+    container_name: sentinelpay_scheduler
+    command: php artisan schedule:work
+    environment:
+      QUEUE_CONNECTION: rabbitmq
 
 networks:
   sentinelpay:

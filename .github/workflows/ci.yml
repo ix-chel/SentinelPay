@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sentinelpay_test
+          POSTGRES_USER: sentinelpay
+          POSTGRES_PASSWORD: sentinelpay_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U sentinelpay -d sentinelpay_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_DATABASE: sentinelpay_test
+      DB_USERNAME: sentinelpay
+      DB_PASSWORD: sentinelpay_ci
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: bcmath, fileinfo, mbstring, pdo_pgsql, sockets
+          coverage: none
+          tools: composer:v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install PHP dependencies
+        run: |
+          composer validate --no-check-publish
+          composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run unit, feature, and concurrency tests
+        env:
+          DB_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          app_key="$(php artisan key:generate --show --no-ansi --no-interaction)"
+          APP_KEY="$app_key" php artisan test --fail-on-skipped

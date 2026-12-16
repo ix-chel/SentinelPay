@@ -2,31 +2,32 @@
 
 use App\Models\Account;
 use App\Models\User;
+use Database\Seeders\DatabaseSeeder;
 use Illuminate\Support\Facades\Hash;
 
 describe('Authentication API — Sanctum Token Lifecycle', function () {
 
     it('authenticates user with valid credentials and returns Bearer token', function () {
         $user = User::factory()->create([
-            'email'    => 'alice@sentinelpay.io',
+            'email' => 'alice@sentinelpay.io',
             'password' => Hash::make('SecretPass123!'),
         ]);
 
         $response = $this->postJson('/api/v1/auth/login', [
-            'email'    => 'alice@sentinelpay.io',
+            'email' => 'alice@sentinelpay.io',
             'password' => 'SecretPass123!',
         ]);
 
         $response->assertStatus(200)
             ->assertJson([
-                'status'  => 'success',
+                'status' => 'success',
                 'message' => 'Authenticated successfully.',
-                'data'    => [
+                'data' => [
                     'token_type' => 'Bearer',
-                    'user'       => [
-                        'id'    => $user->id,
+                    'user' => [
+                        'id' => $user->id,
                         'email' => 'alice@sentinelpay.io',
-                        'name'  => $user->name,
+                        'name' => $user->name,
                     ],
                 ],
             ]);
@@ -36,12 +37,12 @@ describe('Authentication API — Sanctum Token Lifecycle', function () {
 
     it('rejects login with invalid password with 401', function () {
         User::factory()->create([
-            'email'    => 'bob@sentinelpay.io',
+            'email' => 'bob@sentinelpay.io',
             'password' => Hash::make('CorrectPassword123!'),
         ]);
 
         $response = $this->postJson('/api/v1/auth/login', [
-            'email'    => 'bob@sentinelpay.io',
+            'email' => 'bob@sentinelpay.io',
             'password' => 'WrongPassword!',
         ]);
 
@@ -51,7 +52,7 @@ describe('Authentication API — Sanctum Token Lifecycle', function () {
 
     it('rejects login with non-existent email with 401', function () {
         $response = $this->postJson('/api/v1/auth/login', [
-            'email'    => 'nonexistent@sentinelpay.io',
+            'email' => 'nonexistent@sentinelpay.io',
             'password' => 'AnyPassword123!',
         ]);
 
@@ -75,7 +76,7 @@ describe('Authentication API — Sanctum Token Lifecycle', function () {
 
         $response->assertStatus(200)
             ->assertJson([
-                'status'  => 'success',
+                'status' => 'success',
                 'message' => 'Token revoked. You have been logged out.',
             ]);
 
@@ -111,6 +112,23 @@ describe('Authentication API — Sanctum Token Lifecycle', function () {
         $this->withHeader('Authorization', "Bearer {$token}")
             ->getJson("/api/v1/accounts/{$account->id}/balance")
             ->assertStatus(401);
+    });
+
+    it('seeds demo users with usable passwords in testing environment', function () {
+        $this->seed(DatabaseSeeder::class);
+
+        foreach (['alice@sentinelpay.io', 'bob@sentinelpay.io'] as $email) {
+            $response = $this->postJson('/api/v1/auth/login', [
+                'email' => $email,
+                'password' => config('sentinelpay.demo_user_password'),
+            ]);
+
+            $response->assertStatus(200)
+                ->assertJsonPath('data.token_type', 'Bearer')
+                ->assertJsonPath('data.user.email', $email);
+
+            expect($response->json('data.token'))->not->toBeEmpty();
+        }
     });
 
 });

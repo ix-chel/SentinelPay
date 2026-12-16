@@ -3,9 +3,10 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -27,32 +28,33 @@ class AuthController extends Controller
     public function login(Request $request): JsonResponse
     {
         $credentials = $request->validate([
-            'email'    => ['required', 'email'],
+            'email' => ['required', 'email'],
             'password' => ['required', 'string'],
         ]);
 
-        if (! Auth::attempt($credentials)) {
+        $user = User::where('email', $credentials['email'])->first();
+
+        if (! $user || ! Hash::check($credentials['password'], $user->password)) {
             throw ValidationException::withMessages([
                 'email' => ['The provided credentials are incorrect.'],
             ])->status(401);
         }
 
-        /** @var \App\Models\User $user */
-        $user  = Auth::user();
+        /** @var User $user */
         $token = $user->createToken('api-token')->plainTextToken;
 
         $accounts = $user->accounts()->get(['id', 'balance', 'currency', 'is_active']);
 
         return response()->json([
-            'status'  => 'success',
+            'status' => 'success',
             'message' => 'Authenticated successfully.',
-            'data'    => [
-                'token'      => $token,
+            'data' => [
+                'token' => $token,
                 'token_type' => 'Bearer',
-                'user'       => [
-                    'id'       => $user->id,
-                    'name'     => $user->name,
-                    'email'    => $user->email,
+                'user' => [
+                    'id' => $user->id,
+                    'name' => $user->name,
+                    'email' => $user->email,
                     'accounts' => $accounts,
                 ],
             ],
@@ -69,7 +71,7 @@ class AuthController extends Controller
         $request->user()->currentAccessToken()->delete();
 
         return response()->json([
-            'status'  => 'success',
+            'status' => 'success',
             'message' => 'Token revoked. You have been logged out.',
         ]);
     }

@@ -453,17 +453,18 @@ describe('HMAC Signature Middleware', function () {
         $sender   = Account::factory()->withBalance(500.00)->create(['currency' => 'USD']);
         $receiver = Account::factory()->withBalance(0.00)->create(['currency' => 'USD']);
 
-        $payload = json_encode([
+        $payload = [
             'sender_account_id'   => $sender->id,
             'receiver_account_id' => $receiver->id,
             'amount'              => '100.00',
             'currency'            => 'USD',
             'idempotency_key'     => Str::uuid()->toString(),
-        ]);
+        ];
 
-        $this->postJson('/api/v1/transfers', json_decode($payload, true))
-             ->assertStatus(401)
-             ->assertJsonFragment(['error' => 'Missing X-Signature header.']);
+        $this->postJson('/api/v1/transfers', $payload, [
+            'X-Client-Id' => 'test-m2m-client',
+        ])->assertStatus(401)
+          ->assertJsonFragment(['error' => 'MISSING_SIGNATURE']);
     });
 
     it('rejects requests with invalid signature', function () {
@@ -478,13 +479,15 @@ describe('HMAC Signature Middleware', function () {
             'idempotency_key'     => Str::uuid()->toString(),
         ];
 
-        $this->postJson('/api/v1/transfers', $payload, [
-            'X-Signature' => 'tampered-signature-value',
-        ])->assertStatus(403)
-          ->assertJsonFragment(['error' => 'Invalid signature.']);
+        $headers = \App\Support\HmacSigner::createHeaders('test-m2m-client', 'secret', json_encode($payload));
+        $headers['X-Signature'] = 'tampered-signature-value';
+
+        $this->postJson('/api/v1/transfers', $payload, $headers)
+             ->assertStatus(403)
+             ->assertJsonFragment(['error' => 'INVALID_SIGNATURE']);
     });
 
-    it('accepts requests with a valid HMAC-SHA256 signature', function () {
+    it('accepts requests with a valid HMAC-SHA256 signature from authorized M2M client', function () {
         $sender   = Account::factory()->withBalance(1000.00)->create(['currency' => 'USD']);
         $receiver = Account::factory()->withBalance(0.00)->create(['currency' => 'USD']);
 
@@ -496,14 +499,12 @@ describe('HMAC Signature Middleware', function () {
             'idempotency_key'     => Str::uuid()->toString(),
         ];
 
-        $rawBody  = json_encode($payload);
-        $secret   = config('sentinelpay.hmac_secret');
-        $signature = hash_hmac('sha256', $rawBody, $secret);
+        $secret = config('sentinelpay.m2m_clients.test-m2m-client.secret');
+        $headers = \App\Support\HmacSigner::createHeaders('test-m2m-client', $secret, json_encode($payload));
 
-        $this->postJson('/api/v1/transfers', $payload, [
-            'X-Signature' => $signature,
-        ])->assertStatus(201)
-          ->assertJsonFragment(['status' => 'success']);
+        $this->postJson('/api/v1/transfers', $payload, $headers)
+             ->assertStatus(201)
+             ->assertJsonFragment(['status' => 'success']);
     });
 
     it('returns HTTP 409 Conflict when idempotency key is reused with different payload on API endpoint', function () {
@@ -518,14 +519,12 @@ describe('HMAC Signature Middleware', function () {
             'currency'            => 'USD',
             'idempotency_key'     => $key,
         ];
-        $secret    = config('sentinelpay.hmac_secret');
-        $signature1 = hash_hmac('sha256', json_encode($payload1), $secret);
+        $secret = config('sentinelpay.m2m_clients.test-m2m-client.secret');
+        $headers1 = \App\Support\HmacSigner::createHeaders('test-m2m-client', $secret, json_encode($payload1));
 
-        $this->postJson('/api/v1/transfers', $payload1, [
-            'X-Signature' => $signature1,
-        ])->assertStatus(201);
+        $this->postJson('/api/v1/transfers', $payload1, $headers1)->assertStatus(201);
 
-        // Second request with SAME key but DIFFERENT amount
+        // Second request with SAME key but DIFFERENT amount (legitimate client with new nonce)
         $payload2 = [
             'sender_account_id'   => $sender->id,
             'receiver_account_id' => $receiver->id,
@@ -533,16 +532,15 @@ describe('HMAC Signature Middleware', function () {
             'currency'            => 'USD',
             'idempotency_key'     => $key,
         ];
-        $signature2 = hash_hmac('sha256', json_encode($payload2), $secret);
+        $headers2 = \App\Support\HmacSigner::createHeaders('test-m2m-client', $secret, json_encode($payload2));
 
-        $this->postJson('/api/v1/transfers', $payload2, [
-            'X-Signature' => $signature2,
-        ])->assertStatus(409)
-          ->assertJsonFragment([
-              'status' => 'error',
-              'error'  => 'IDEMPOTENCY_CONFLICT',
-              'message' => 'The idempotency key is already associated with a different request.',
-          ]);
+        $this->postJson('/api/v1/transfers', $payload2, $headers2)
+             ->assertStatus(409)
+             ->assertJsonFragment([
+                 'status'  => 'error',
+                 'error'   => 'IDEMPOTENCY_CONFLICT',
+                 'message' => 'The idempotency key is already associated with a different request.',
+             ]);
     });
 
 });

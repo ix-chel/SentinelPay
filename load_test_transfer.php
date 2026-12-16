@@ -56,10 +56,11 @@ if ($argc < 3 || in_array($argv[1] ?? "", ["-h", "--help"], true)) {
 
           Example:
             php load_test_transfer.php \\
-                "019c8b01-0000-0000-0000-000000000001" \\
-                "019c8b01-0000-0000-0000-000000000002" \\
-                --secret="my-real-hmac-secret" \\
-                --requests=100
+                "sender-account-uuid" \\
+                "receiver-account-uuid" \\
+                --secret="${M2M_CLIENT_SECRET}" \\
+                --client="test-m2m-client" \\
+                --requests=10
 
         USAGE
         ,
@@ -73,6 +74,7 @@ $receiverId = $argv[2];
 // ── Parse optional named arguments ───────────────────────────────────────────
 
 $options = [
+    "client" => "test-m2m-client",
     "secret" => "local-dev-hmac-secret-key-change-in-production",
     "url" => "http://localhost:8080/api/v1/transfers",
     "amount" => "10.00",
@@ -171,7 +173,11 @@ for ($i = 0; $i < $numRequests; $i++) {
         "idempotency_key" => $idempotencyKey,
     ]);
 
-    $signature = hash_hmac("sha256", $payload, $secret);
+    $clientId = $options["client"];
+    $timestamp = time();
+    $nonce = "load-nonce-" . bin2hex(random_bytes(16));
+    $canonical = "{$clientId}\n{$timestamp}\n{$nonce}\n{$payload}";
+    $signature = hash_hmac("sha256", $canonical, $secret);
 
     $ch = curl_init($apiUrl);
     curl_setopt_array($ch, [
@@ -181,6 +187,9 @@ for ($i = 0; $i < $numRequests; $i++) {
         CURLOPT_HTTPHEADER => [
             "Content-Type: application/json",
             "Accept: application/json",
+            "X-Client-Id: " . $clientId,
+            "X-Timestamp: " . (string) $timestamp,
+            "X-Nonce: " . $nonce,
             "X-Signature: " . $signature,
         ],
         CURLOPT_TIMEOUT => 30,

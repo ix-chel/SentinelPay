@@ -19,9 +19,10 @@ use Illuminate\Support\Facades\Log;
  *  - POST to any registered webhooks
  *  - Publish an event to a downstream analytics pipeline
  *
- * By implementing ShouldQueue the job is dispatched to the configured queue
- * driver (sync in local native development and testing, RabbitMQ in production cluster)
- * so processing remains decoupled without requiring external brokers locally.
+ * Security & Data Minimization:
+ *  - Raw customer email addresses are masked/redacted.
+ *  - Account balances are excluded from routine operational logs.
+ *  - Structured logs attach correlation_id and transaction_id for distributed tracing.
  */
 class TransactionNotificationJob implements ShouldQueue
 {
@@ -29,12 +30,11 @@ class TransactionNotificationJob implements ShouldQueue
 
     /**
      * Number of times the job may be attempted before being marked failed.
-     * RabbitMQ will re-queue the message up to this many times on failure.
      */
     public int $tries = 3;
 
     /**
-     * Seconds to wait before retrying a failed attempt (exponential feel).
+     * Seconds to wait before retrying a failed attempt.
      */
     public int $backoff = 10;
 
@@ -47,9 +47,6 @@ class TransactionNotificationJob implements ShouldQueue
 
     /**
      * Execute the notification job.
-     *
-     * Eager-loads sender and receiver accounts with their owning users so a
-     * single query covers all data needed for every notification channel.
      */
     public function handle(): void
     {
@@ -59,42 +56,39 @@ class TransactionNotificationJob implements ShouldQueue
         ])->find($this->transactionId);
 
         if (! $transaction) {
-            // The transaction was deleted between dispatch and execution — nothing to do.
             Log::warning('TransactionNotificationJob: transaction not found, skipping.', [
                 'transaction_id' => $this->transactionId,
             ]);
             return;
         }
 
-        $senderEmail   = $transaction->sender->user->email   ?? 'unknown';
-        $receiverEmail = $transaction->receiver->user->email ?? 'unknown';
+        $correlationId = $transaction->idempotency_key ?? $transaction->id;
+        $senderEmail   = $this->maskEmail($transaction->sender?->user?->email);
+        $receiverEmail = $this->maskEmail($transaction->receiver?->user?->email);
 
-        // ── Sender receipt ─────────────────────────────────────────────────────
+        // ── Sender receipt dispatch log (Data-minimized) ──────────────────────
         Log::info('[Notification] Transfer debit receipt dispatched to sender.', [
             'transaction_id'  => $transaction->id,
-            'recipient_email' => $senderEmail,
-            'amount'          => $transaction->amount,
+            'correlation_id'  => $correlationId,
+            'sender_account'  => $transaction->sender_id,
+            'masked_recipient'=> $senderEmail,
+            'channel'         => 'email_receipt',
             'currency'        => $transaction->currency,
-            'new_balance'     => $transaction->sender->balance,
         ]);
 
-        // ── Receiver credit alert ──────────────────────────────────────────────
+        // ── Receiver credit alert dispatch log (Data-minimized) ───────────────
         Log::info('[Notification] Incoming credit alert dispatched to receiver.', [
             'transaction_id'  => $transaction->id,
-            'recipient_email' => $receiverEmail,
-            'amount'          => $transaction->amount,
+            'correlation_id'  => $correlationId,
+            'receiver_account'=> $transaction->receiver_id,
+            'masked_recipient'=> $receiverEmail,
+            'channel'         => 'credit_alert',
             'currency'        => $transaction->currency,
-            'new_balance'     => $transaction->receiver->balance,
         ]);
-
-        // ── Placeholder: webhook / analytics pipeline ──────────────────────────
-        // WebhookDispatcher::send($transaction);
-        // AnalyticsPipeline::record('transfer.completed', $transaction->toArray());
     }
 
     /**
      * Handle a job that has exceeded its maximum number of attempts.
-     * Logs the failure so it surfaces in monitoring dashboards.
      */
     public function failed(\Throwable $exception): void
     {
@@ -102,5 +96,27 @@ class TransactionNotificationJob implements ShouldQueue
             'transaction_id' => $this->transactionId,
             'error'          => $exception->getMessage(),
         ]);
+    }
+
+    /**
+     * Mask an email address to protect customer PII in log aggregators.
+     * E.g., "alice@sentinelpay.io" -> "a***e@sentinelpay.io"
+     */
+    private function maskEmail(?string $email): string
+    {
+        if (empty($email) || ! str_contains($email, '@')) {
+            return '[redacted]';
+        }
+
+        [$localPart, $domain] = explode('@', $email, 2);
+        $length = strlen($localPart);
+
+        if ($length <= 2) {
+            $maskedLocal = substr($localPart, 0, 1) . '***';
+        } else {
+            $maskedLocal = substr($localPart, 0, 1) . '***' . substr($localPart, -1);
+        }
+
+        return $maskedLocal . '@' . $domain;
     }
 }
