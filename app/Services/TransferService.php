@@ -6,14 +6,16 @@ use App\Exceptions\AccountInactiveException;
 use App\Exceptions\AccountNotFoundException;
 use App\Exceptions\IdempotencyConflictException;
 use App\Exceptions\InsufficientFundsException;
-use App\Jobs\TransactionNotificationJob;
 use App\Models\Account;
 use App\Models\Ledger;
 use App\Models\Transaction;
+use Closure;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+use Throwable;
 
 class TransferService
 {
@@ -22,12 +24,16 @@ class TransferService
      */
     private const IDEMPOTENCY_TTL_SECONDS = 86400;
 
+    public function __construct(private readonly TransactionNotificationOutbox $notificationOutbox)
+    {
+    }
+
     /**
      * Execute a funds transfer with:
      *  1. PostgreSQL-backed idempotency verification (Cache acceleration + DB uniqueness)
      *  2. PostgreSQL pessimistic locking (eliminates race conditions / overdrafts)
      *  3. Append-only ledger entries (immutable audit trail)
-     *  4. Async notification dispatch (sync in local dev/tests, broker in multi-node)
+     *  4. Durable notification outbox written with the ledger
      *
      * @throws \App\Exceptions\InsufficientFundsException
      * @throws \App\Exceptions\AccountInactiveException
@@ -40,7 +46,7 @@ class TransferService
         string $amount,
         string $currency,
         string $idempotencyKey,
-        string $signature,
+        ?string $signature = null,
     ): Transaction {
         // ──────────────────────────────────────────────────────────────────────
         // Step 1: Idempotency Check (Fast-path Cache + PostgreSQL Source of Truth)
@@ -59,10 +65,12 @@ class TransferService
 
         $cacheKey = "idempotency:{$idempotencyKey}";
 
-        $cachedTransactionId = Cache::get($cacheKey);
+        $cachedTransactionId = $this->useIdempotencyCache('read', fn () => Cache::get($cacheKey));
 
-        if ($cachedTransactionId !== null) {
-            $transaction = Transaction::find($cachedTransactionId);
+        if (is_string($cachedTransactionId) && Str::isUuid($cachedTransactionId)) {
+            $transaction = Transaction::whereKey($cachedTransactionId)
+                ->where("idempotency_key", $idempotencyKey)
+                ->first();
 
             if ($transaction) {
                 $existingHash = $transaction->payload_hash ?? $this->calculatePayloadFingerprint(
@@ -103,7 +111,7 @@ class TransferService
                     "cached_id" => $cachedTransactionId,
                 ],
             );
-            Cache::forget($cacheKey);
+            $this->useIdempotencyCache('forget', fn () => Cache::forget($cacheKey));
         }
 
         // Database source-of-truth check for idempotency
@@ -136,7 +144,7 @@ class TransferService
                     "transaction_id" => $existingTransaction->id,
                 ],
             );
-            Cache::put($cacheKey, $existingTransaction->id, self::IDEMPOTENCY_TTL_SECONDS);
+            $this->rememberTransaction($cacheKey, $existingTransaction->id);
             return $existingTransaction;
         }
 
@@ -159,17 +167,9 @@ class TransferService
                 $signature,
                 $payloadHash,
             ): Transaction {
-                // Sort both UUIDs before locking to guarantee a consistent
-                // acquisition order regardless of which direction the transfer
-                // flows. Without this, Transfer A (alice→bob) and Transfer B
-                // (bob→alice) running concurrently would deadlock each other.
-                $lockIds = [$senderAccountId, $receiverAccountId];
-                sort($lockIds);
-
-                // SELECT … FOR UPDATE acquires an exclusive row-level lock on
-                // both accounts until this transaction commits or rolls back.
-                // Any other transaction trying to touch these rows will block.
-                $accounts = Account::whereIn("id", $lockIds)
+                // Acquire the account locks in UUID order for both transfer directions.
+                $accounts = Account::whereIn("id", [$senderAccountId, $receiverAccountId])
+                    ->orderBy("id")
                     ->lockForUpdate()
                     ->get()
                     ->keyBy("id");
@@ -210,9 +210,7 @@ class TransferService
                 }
 
                 // ── Create Transaction record ──────────────────────────────
-                // Inserted as STATUS_PROCESSING so a crash after this point
-                // leaves an identifiable record for reconciliation rather than
-                // silently disappearing.
+                // The initial status is visible only within this database transaction.
                 $transaction = Transaction::create([
                     "idempotency_key" => $idempotencyKey,
                     "payload_hash" => $payloadHash,
@@ -257,16 +255,17 @@ class TransferService
                 // ── Mark transaction completed ─────────────────────────────
                 $transaction->status = Transaction::STATUS_COMPLETED;
                 $transaction->save();
+                $this->notificationOutbox->record($transaction->id);
 
                 Log::info(
                     "[Transfer] Transfer completed successfully inside DB transaction.",
                     [
-                        "transaction_id" => $transaction->id,
+                        "transaction_id"  => $transaction->id,
+                        "correlation_id"  => $idempotencyKey,
                         "idempotency_key" => $idempotencyKey,
-                        "amount" => $amountDecimal,
-                        "currency" => $currency,
-                        "sender_id" => $senderAccountId,
-                        "receiver_id" => $receiverAccountId,
+                        "currency"        => $currency,
+                        "sender_id"       => $senderAccountId,
+                        "receiver_id"     => $receiverAccountId,
                     ],
                 );
 
@@ -292,7 +291,10 @@ class TransferService
             $transaction = Transaction::where(
                 "idempotency_key",
                 $idempotencyKey,
-            )->firstOrFail();
+            )->first();
+            if (! $transaction) {
+                throw $e;
+            }
 
             $existingHash = $transaction->payload_hash ?? $this->calculatePayloadFingerprint(
                 $transaction->sender_id,
@@ -313,37 +315,41 @@ class TransferService
                     "Idempotency key '{$idempotencyKey}' has already been used with a different request payload.",
                 );
             }
-
-            // Warm the cache so subsequent requests skip this path entirely.
-            Cache::put(
-                $cacheKey,
-                $transaction->id,
-                self::IDEMPOTENCY_TTL_SECONDS,
-            );
-
-            return $transaction;
         }
 
-        // ──────────────────────────────────────────────────────────────────────
-        // Step 3: Cache idempotency key → transaction ID
-        //
-        // Stored AFTER the DB transaction commits so that if the app crashes
-        // between commit and here, the next request falls through to the DB
-        // path rather than caching a non-existent ID.
-        // ──────────────────────────────────────────────────────────────────────
-        Cache::put($cacheKey, $transaction->id, self::IDEMPOTENCY_TTL_SECONDS);
-
-        // ──────────────────────────────────────────────────────────────────────
-        // Step 4: Dispatch async notification
-        //
-        // Pushed onto the queue AFTER caching so the notification always refers
-        // to a committed, cacheable transaction. In production the job is routed
-        // to RabbitMQ; in the test environment QUEUE_CONNECTION=sync means it
-        // runs inline so tests remain deterministic without a broker.
-        // ──────────────────────────────────────────────────────────────────────
-        TransactionNotificationJob::dispatch($transaction->id);
+        $this->rememberTransaction($cacheKey, $transaction->id);
 
         return $transaction;
+    }
+
+    private function rememberTransaction(string $cacheKey, string $transactionId): void
+    {
+        $write = fn () => $this->useIdempotencyCache(
+            'write',
+            fn () => Cache::put($cacheKey, $transactionId, self::IDEMPOTENCY_TTL_SECONDS),
+        );
+
+        if (DB::transactionLevel() > 0) {
+            DB::afterCommit($write);
+
+            return;
+        }
+
+        $write();
+    }
+
+    private function useIdempotencyCache(string $operation, Closure $callback): mixed
+    {
+        try {
+            return $callback();
+        } catch (Throwable $error) {
+            Log::warning('[Transfer] Idempotency cache unavailable. PostgreSQL remains authoritative.', [
+                'operation' => $operation,
+                'exception' => $error::class,
+            ]);
+
+            return null;
+        }
     }
 
     /**

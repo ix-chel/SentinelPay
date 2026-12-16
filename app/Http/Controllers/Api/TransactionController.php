@@ -29,12 +29,12 @@ class TransactionController extends Controller
     {
         $validated = $request->validated();
 
-        // If an authenticated user is present (e.g. via Sanctum), enforce sender account ownership.
-        // Pure M2M HMAC-only requests remain supported without user tokens (full M2M binding deferred to Phase 3).
         $user = $request->user() ?: auth('sanctum')->user();
+        $m2mClient = $request->attributes->get('m2m_client');
+
         if ($user) {
             $senderAccount = Account::find($validated["sender_account_id"]);
-            if ($senderAccount && $senderAccount->user_id !== $user->id) {
+            if (! $senderAccount || $senderAccount->user_id !== $user->id) {
                 return response()->json(
                     [
                         "status" => "error",
@@ -44,6 +44,27 @@ class TransactionController extends Controller
                     JsonResponse::HTTP_FORBIDDEN,
                 );
             }
+        } elseif ($m2mClient) {
+            $senderAccountId = $validated["sender_account_id"];
+            if (! $m2mClient->canDebitAccount($senderAccountId)) {
+                return response()->json(
+                    [
+                        "status" => "error",
+                        "error" => "FORBIDDEN",
+                        "message" => "M2M client is not authorized to debit this account.",
+                    ],
+                    JsonResponse::HTTP_FORBIDDEN,
+                );
+            }
+        } else {
+            return response()->json(
+                [
+                    "status" => "error",
+                    "error" => "UNAUTHORIZED",
+                    "message" => "Authentication required to initiate a transfer.",
+                ],
+                JsonResponse::HTTP_UNAUTHORIZED,
+            );
         }
 
         // Read the raw signature from the header (already validated by HMAC middleware)
@@ -148,13 +169,43 @@ class TransactionController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $accounts = $request->user()->accounts()
+        $user = $request->user();
+        $accounts = $user->accounts()
             ->get(['id', 'balance', 'currency', 'is_active', 'created_at']);
 
-        return response()->json([
+        $response = [
             "status" => "success",
             "data" => $accounts,
-        ]);
+        ];
+
+        if (app()->environment(['local', 'testing'])) {
+            $aliceEmail = config('sentinelpay.demo_sender_email');
+            $bobEmail = config('sentinelpay.demo_recipient_email');
+            $demoRecipient = match ($user->email) {
+                $aliceEmail => ['email' => $bobEmail, 'name' => 'Bob Demo'],
+                $bobEmail => ['email' => $aliceEmail, 'name' => 'Alice Demo'],
+                default => null,
+            };
+
+            if ($demoRecipient === null) {
+                return response()->json($response);
+            }
+
+            $recipient = Account::whereRelation('user', 'email', $demoRecipient['email'])
+                ->where('currency', 'USD')
+                ->where('is_active', true)
+                ->orderBy('id')
+                ->first(['id', 'currency']);
+
+            if ($recipient) {
+                $response['demo_recipient'] = [
+                    ...$recipient->only(['id', 'currency']),
+                    'name' => $demoRecipient['name'],
+                ];
+            }
+        }
+
+        return response()->json($response);
     }
 
     /**

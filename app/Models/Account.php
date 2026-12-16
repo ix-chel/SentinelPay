@@ -15,12 +15,14 @@ class Account extends Model
 
     protected $fillable = [
         'user_id',
+        'opening_balance',
         'balance',
         'currency',
         'is_active',
     ];
 
     protected $casts = [
+        'opening_balance' => 'decimal:2',
         'balance' => 'decimal:2',
         'is_active' => 'boolean',
     ];

@@ -7,12 +7,12 @@ This document details the system architecture, concurrency control models, datab
 SentinelPay is a high-availability, security-oriented financial payment platform designed to prevent double-spending, race conditions, payload tampering, and ledger manipulation.
 
 ### Technology Stack
-- **API Framework**: Laravel 12 on PHP 8.2+
+- **API Framework**: Laravel 12 on PHP 8.4 in development and CI
 - **Relational Database**: PostgreSQL (ACID compliant with CHECK constraints & PL/pgSQL triggers)
 - **Token Authentication**: Laravel Sanctum with UUID morph support
 - **Payload Verification**: HMAC-SHA256 with timing-safe constant-time evaluation
 - **Caching**: File/Array cache for local development; Redis for multi-node deployments
-- **Message Pipeline**: Decoupled async job architecture (`TransactionNotificationJob`)
+- **Message Pipeline**: PostgreSQL notification outbox and a scheduled queue publisher
 - **Operations Console**: Vanilla ES module dashboard engine with Dark Liquid Glass Fintech design system
 
 ```mermaid
@@ -41,7 +41,9 @@ graph TD
     end
 
     subgraph Asynchronous Queue
-        TransferService -->|Dispatch on Commit| Queue[TransactionNotificationJob]
+        TransferService -->|Record alongside ledger| Outbox[(PostgreSQL notification outbox)]
+        Outbox --> Relay[Scheduled notification publisher]
+        Relay --> Queue[TransactionNotificationJob]
     end
 ```
 
@@ -49,16 +51,15 @@ graph TD
 
 ## 2. Concurrency Control & Race Prevention
 
-SentinelPay uses **Pessimistic Row-Level Locking** to completely eliminate race conditions and double-spending.
+SentinelPay uses pessimistic row-level locking to serialize transfers that touch the same accounts.
 
-### Deadlock-Free UUID Ordering
-When transferring funds between `sender` and `receiver`, concurrent requests moving in opposing directions (e.g., Alice $\rightarrow$ Bob and Bob $\rightarrow$ Alice) could deadlock if locks are acquired in arbitrary order. SentinelPay resolves this by sorting account UUIDs alphabetically before executing the database lock:
+### Account Lock Ordering
+
+Concurrent transfers in opposite directions can acquire the same two account locks in conflicting orders. The query orders the matching rows by account UUID before locking, so both transfer directions acquire those locks in the same order.
 
 ```php
-$lockIds = [$senderAccountId, $receiverAccountId];
-sort($lockIds);
-
-$accounts = Account::whereIn('id', $lockIds)
+$accounts = Account::whereIn('id', [$senderAccountId, $receiverAccountId])
+    ->orderBy('id')
     ->lockForUpdate()
     ->get()
     ->keyBy('id');
@@ -72,7 +73,7 @@ The `SELECT ... FOR UPDATE` query establishes an exclusive row lock on both acco
 
 To protect against network retries causing duplicate debits, SentinelPay implements strict idempotency backed by PostgreSQL:
 
-1. **Fast-Path Cache**: The API first inspects the cache for the given `idempotency_key`. If present and the payload matches, the existing transaction is returned without touching the database.
+1. **Fast-Path Cache**: The API uses the cache to locate a transaction ID, then verifies the key and payload against the database record. If the cache is unavailable, the API falls back to the PostgreSQL lookup. Cache warming runs after commit and its failure does not change the transfer result.
 2. **PostgreSQL Source of Truth**: The `transactions` table enforces a database-level `UNIQUE (idempotency_key)` constraint.
 3. **Canonical Payload Fingerprinting**: To prevent silent reuse of an idempotency key with conflicting parameters (e.g. altering amount or recipient), `TransferService` computes a SHA-256 hash over canonical normalized fields (`amount`, `currency`, `sender_id`, `receiver_id`). Mismatched fingerprints throw `IdempotencyConflictException` and return `HTTP 409 Conflict`.
 4. **TOCTOU Race Handling**: If concurrent requests arrive simultaneously before cache warming occurs, PostgreSQL's unique constraint causes the duplicate to throw `UniqueConstraintViolationException`. SentinelPay intercepts this error, re-fetches the committed winner's transaction, validates the fingerprint, and gracefully returns the record without surfacing 500 errors.
@@ -87,3 +88,11 @@ Financial integrity mandates that ledger records can never be mutated or erased.
    `update()` and `delete()` methods throw `RuntimeException` on any attempt to modify ledger records via the application.
 2. **Database Trigger Guard (`ledgers` table)**:
    A PL/pgSQL trigger function (`prevent_ledger_mutation()`) is bound to `BEFORE UPDATE` and `BEFORE DELETE` on the `ledgers` table, raising a PostgreSQL database exception if raw SQL or direct DBA updates are attempted.
+
+## 5. Notification Recovery
+
+The same database transaction writes the balances, ledger entries, completed transfer, and one outbox row keyed by transaction ID. The API can respond once that commit succeeds. The queue connection is used by the publisher in a separate process.
+
+The publisher selects one due event at a time with `FOR UPDATE SKIP LOCKED`. The lock covers the outbox row while the publisher hands the job to the configured driver. A failed dispatch leaves the event pending with an exponential delay from 30 seconds up to 8 minutes. [PostgreSQL row locking](https://www.postgresql.org/docs/16/sql-select.html#SQL-FOR-UPDATE-SHARE)
+
+`published_at` records the successful return from queue dispatch. If the publisher exits between dispatch and the database update, it can send the job again. The current notification job writes receipt and credit-alert logs. A future external delivery provider should deduplicate by transaction ID and notification channel.

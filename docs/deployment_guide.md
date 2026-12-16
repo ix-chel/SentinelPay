@@ -91,6 +91,24 @@ php artisan migrate --force
 
 ## 3. Operational Integrity & Audit Tooling
 
+### Notification Outbox
+
+Apply the outbox migration before deploying the new transfer service. New transfers create outbox events. Existing transactions are left out of the outbox to avoid sending historical notifications.
+
+Run `php artisan schedule:run` every minute in production, alongside the queue worker for the same queue connection. Docker Compose starts the `scheduler` and RabbitMQ `queue` worker. For a local run with `QUEUE_CONNECTION=sync`, `php artisan notifications:publish --limit=100` publishes and executes ready jobs inline. The outbox accepts the direct drivers `sync`, `database`, `rabbitmq`, `redis`, `sqs`, and `beanstalkd`. [Laravel scheduler](https://laravel.com/docs/12.x/scheduling#running-the-scheduler)
+
+The scheduled publisher writes its result to `storage/logs/notification-outbox.log`. After an outage, restore the queue connection and let the scheduler retry due events. The command exits with a failure status when it defers a failed dispatch.
+
+```sql
+SELECT count(*) AS pending,
+       min(t.created_at) AS oldest_pending_transfer_at
+FROM transaction_notification_outbox AS o
+JOIN transactions AS t ON t.id = o.transaction_id
+WHERE o.published_at IS NULL;
+```
+
+The idempotency lookup uses PostgreSQL when its cache operation fails. The earlier request controls, such as rate limiting and the M2M nonce check, still depend on their configured cache.
+
 ### Ledger Reconciliation Audit
 Run the built-in ledger audit tool to mathematically verify that all account balances match the cumulative sum of immutable ledger entries:
 ```bash
