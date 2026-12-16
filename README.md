@@ -14,6 +14,8 @@ After the [quickstart](#local-quickstart), open the [local dashboard](http://loc
 
 The receipt shows the HTTP responses and before-and-after readings from the sender's balance endpoint. The demo uses seeded accounts and writes to your local ledger.
 
+[Browser walkthrough, screenshots, and PostgreSQL verification](docs/browser-transfer-demo.md)
+
 The sign-in dialog sends `POST /api/v1/auth/login`. A successful login returns a Sanctum bearer token, which the dashboard uses to fetch accounts, read balances, and submit transfers. **Sign out** calls `POST /api/v1/auth/logout` to revoke the current token. The [PowerShell API walkthrough](docs/api_documentation.md#local-api-smoke-test-powershell-7) exercises the same flow directly.
 
 ![Transfer receipt showing HTTP 201 for the original request and retry, HTTP 409 for the changed amount, and a single balance change](docs/images/idempotency-demo.png)
